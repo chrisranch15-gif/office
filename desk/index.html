@@ -532,6 +532,14 @@ sup.fn a{color:var(--accent);text-decoration:none;font-family:var(--sans);font-w
 .ptile .pt-a button[aria-pressed="true"]{background:#E7D7BF;border-color:#E7D7BF;color:#1a1a1a}
 
 .agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}.atile{display:grid;gap:6px;align-content:start}.atile a{display:grid;gap:6px;color:inherit;text-decoration:none}.atile img,.atile .ph{width:100%;aspect-ratio:4/5;object-fit:cover;border-radius:10px;background:var(--line);border:1px solid var(--line)}.atile b{font-size:14px;font-weight:600;line-height:1.3}.atile .chip{justify-self:start}
+
+/* Needs you tiles (same as the Office) */
+.ntiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:0 0 28px}
+.ntile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;min-height:120px;display:flex;flex-direction:column;gap:6px;text-decoration:none;color:var(--ink)}
+.ntile .nt-top{display:flex;align-items:center;justify-content:space-between}
+.ntile .nt-i{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;color:var(--tone);background:color-mix(in srgb,var(--tone) 14%,var(--card))}
+.ntile .nt-n{font-family:var(--serif);font-size:28px;line-height:1;color:var(--tone)}
+.ntile .nt-t{font-size:16px;font-weight:600}.ntile .nt-s{font-size:13px;color:var(--muted)}
 </style></head>
 <body><main id="app" aria-live="polite"></main>
 <script>
@@ -5151,8 +5159,8 @@ function desk() {
   const s = l.saved;
   return deskShell('desk', `<div class="narrow" style="padding:0">
   <p class="say">${pendingDeal() ? 'Under contract' + (pendingDeal()[13] ? ', closing ' + new Date(pendingDeal()[13] + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) : '') + '.' : realStage() ? esc({ 'Live': 'Live and working.', 'Coming soon': 'Coming soon, quietly building interest.', 'Getting ready': 'Getting ready to launch.', 'Under contract': 'Under contract.', 'Closed': 'Closed.' }[realStage()] || realStage()) : ui.listRows ? esc(lead) : 'Checking where this listing stands.'} ${n <= 3 ? words[n] : n + ' decisions are yours.'}</p>
-  ${whatChangedDesk()}${pendingDeal() ? dealBlock() + tcBlock() + offerBlock() + sellerBlock() + improveBlock() + tellBlock() + assetsBlock() + shareBar() + showBlock() + `<div style="opacity:.6">${ohBlock()}</div>` + photoBlock()
-    : offerBlock() + tcBlock() + sellerBlock() + improveBlock() + shareBar() + ohBlock() + assetsBlock() + showBlock() + tellBlock() + photoBlock()}
+  ${whatChangedDesk()}${pendingDeal() ? dealBlock() + tcBlock() + needsTiles() + offerBlock() + sellerBlock() + improveBlock() + tellBlock() + assetsBlock() + shareBar() + showBlock() + `<div style="opacity:.6">${ohBlock()}</div>` + photoBlock()
+    : offerBlock() + tcBlock() + needsTiles() + sellerBlock() + improveBlock() + shareBar() + ohBlock() + assetsBlock() + showBlock() + tellBlock() + photoBlock()}
 
   ${n ? `<div class="decisions">${ds.slice(0, 2).map(decisionCard).join('')}</div>${n > 2 ? `<details style="margin-top:20px"><summary class="btn ghost" style="display:inline-flex">${n - 2} more</summary><div class="decisions" style="margin-top:20px">${ds.slice(2).map(decisionCard).join('')}</div></details>` : ''}`
     : `<div class="decision" style="margin-top:40px"><div class="t">All quiet. The Concierge is handling the rest.</div><div class="d">You’ll see something here only when a fact conflicts, a judgment call is needed, a connection breaks, or pricing and contracts are involved.</div></div>`}
@@ -5847,10 +5855,23 @@ function following() {
     <span class="small muted">${f.follower.active ? 'Updates by ' + (f.follower.channel === 'text' ? 'text' : 'email') + ' · code ' + esc(f.follower.code) : 'You’ve stopped following. Nothing more will be sent.'}</span>
     ${f.follower.active ? '<button class="btn text small" data-act="unfollow">Stop following</button>' : '<button class="btn text small" data-act="follow">Follow again</button>'}</div></div></div></div>`;
 }
+/* Needs you tiles (Chris, Dec 1, 2026, same as the Office): the deal items stay on top as full cards; everything else sits side by side,
+   a colored tile per kind with its count, and a tap jumps to that part of the Desk. */
+function needsTiles() {
+  if (!isStaff()) return '';
+  const num = (String(street()).match(/^\d+/) || [''])[0], out = [];
+  if (typeof SocialUI !== 'undefined') { const p = SocialUI.waiting().filter(w => String(w.set.key).indexOf(num) === 0).reduce((a, w) => a + w.posts.length, 0);
+    if (p) out.push(['social', 'Social posts', p, 'Ready for your OK', '#7A4656', '<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4"/>']); }
+  if (typeof ImproveUI !== 'undefined') { const it = ImproveUI.needs(), q = it.find(x => /^Seller question/.test(x.t));
+    if (q) out.push(['sellerq', 'Seller questions', +((/: (\d+)$/.exec(q.t) || [])[1] || 1), 'Waiting for your answer', '#3E5878', '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17h.01"/>']); }
+  const fs = L().followers.filter(f => f.active).length; if (fs) out.push(['followers', 'Following this home', fs, 'Told about every change', '#2F5F53', '<path d="M12 21s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 11c0 5.6-7 10-7 10z"/>']);
+  if (!out.length) return '';
+  return `<div class="eyebrow" style="color:var(--muted);margin:8px 0 12px">Everything else</div><div class="ntiles">${out.map(([id, t, n, sub, c, path]) => `<a href="#" class="ntile" data-scroll="${id}" style="--tone:${c}"><span class="nt-top"><span class="nt-i" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">${path}</svg></span><span class="nt-n">${n}</span></span><span class="nt-t">${esc(t)}</span><span class="nt-s">${esc(sub)}</span></a>`).join('')}</div>`;
+}
 function followersBlock() {
   const fs = L().followers.filter(f => f.active);
   if (!fs.length) return '';
-  return `<div style="margin-top:44px"><h2 class="serif" style="font-size:26px;margin:0 0 4px">Following this home · ${fs.length}</h2><p class="small muted" style="margin:0 0 14px">Each is told automatically about price, open houses and status. Warm buyers — worth a personal call.</p>
+  return `<div id="followers" style="margin-top:44px"><h2 class="serif" style="font-size:26px;margin:0 0 4px">Following this home · ${fs.length}</h2><p class="small muted" style="margin:0 0 14px">Each is told automatically about price, open houses and status. Warm buyers — worth a personal call.</p>
   <div class="list">${fs.slice(0, 5).map(f => `<div><span aria-hidden="true">♡</span><span>${esc(f.name || 'A buyer')} <span class="muted small">· ${f.channel}${f.consent ? '' : ' · no consent, not messaged'}</span></span><span class="when">${ago(f.at)}</span></div>`).join('')}</div></div>`;
 }
 
