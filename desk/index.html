@@ -593,6 +593,17 @@ sup.fn a{color:var(--accent);text-decoration:none;font-family:var(--sans);font-w
       .finally(function () { if (timer) clearTimeout(timer); })
       .then(function (j) { if (j && j.reason === 'locked' && !lockedOut(nk)) return { ok: false, hold: true, nowrite: true, reason: 'signin' }; return j || { ok: false, hold: true }; });
   };
+  // R6: the record op (offer status, marketing change OK, improvement calls, seller answers). Answers come back as they are (the Desk reads
+  // ok / nowrite / unsure); only a request that got no readable answer rejects, and the Desk then sends it once more with the same save id.
+  window.RANCH_RECORD = function (b) {
+    var nk = keyNow(); if (!nk) return Promise.resolve({ ok: false, nowrite: true, reason: 'locked' });
+    var body = {}; for (var k in b) body[k] = b[k]; body.type = 'office'; body.key = nk;
+    var ac = typeof AbortController === 'function' ? new AbortController() : null, timer = ac ? setTimeout(function () { ac.abort(); }, 30000) : null;
+    return fetch(ENGINE, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal: ac ? ac.signal : undefined })
+      .then(function (r) { return r.json(); })
+      .finally(function () { if (timer) clearTimeout(timer); })
+      .then(function (j) { if (j && j.reason === 'locked') lockedOut(nk); return j; });
+  };
   var mcp = { callTool: function (server, name, input) {
     if (/Metricool|Drive/.test(server)) return Promise.reject({ message: server + ' opens from claude.ai for now.' });
     return engine({ op: 'tool', server: server, name: name, input: input }).then(function (j) { return j.result; });
@@ -4048,6 +4059,387 @@ if (typeof module !== 'undefined') module.exports = LC;
 
 </script>
 <script>
+/* ---------- R6 · Writes that matter, by record identity (source/app/src/records.js) ----------
+   Shared by the Office (source/office/index.html, injected at the Records marker by inject_sites.py) and the Desk (build.py).
+   The plan block below is a copy of the one in source/apps-script/Code.gs, kept identical (source/apps-script/test_records.js). */
+/* ---------- R6 record plan: BEGIN (this block is identical in source/apps-script/Code.gs and source/app/src/records.js; test_records.js checks) ----------
+   Writes that matter (an offer's status, a marketing change's OK, an improvement call, a seller question's answer) find their record by
+   its id, or, before the record has one, by its exact words; check the version (a fingerprint of the record's own cells) the screen read;
+   and only then say which cells change. Nothing here reads or writes the Sheet: the engine (record_) runs this plan under its lock,
+   and the Office and the Desk use the same functions to say which records they showed, so both sides agree on what is meant. */
+const REC_TABS = {
+  'Offers': { width: 17, id: 18, bind: 19 },     // A Received .. Q SOC asked; R Record id; S Listing (which listing it was made on, tied by Chris)
+  'Marketing changes': { width: 7, id: 8 },      // A When .. G Note; H Record id
+  'Improvement review': { width: 14, id: 15 },   // A Week of .. N Undo; O Record id
+  'Seller questions': { width: 11, id: 12 }      // A When asked .. K Source of the answer; L Record id
+};
+const REC_KINDS = { offer: 'Offers', bind: 'Offers', mchange: 'Marketing changes', review: 'Improvement review', answer: 'Seller questions' };
+const REC_ID = /^rec-[a-z0-9]{8,32}$/, REC_CHANGED = 'This changed since you opened it. Refresh.';
+const REC_CONFLICT = 'This changed while it was saving, so I stopped. Check it in the Sheet before you tap again.', REC_OFFICE = 'Open the Office to do this.';
+const REC_HELD = 'This is still being finished. Check What happened.';
+const REC_CALLS = /^(Approve|Not quite|None of these|I don't understand|Skip|Picked [A-D])$/;
+function recCells_(row, width) { const out = []; for (let i = 0; i < width; i++) { const v = row ? row[i] : ''; out.push(v === null || v === undefined ? '' : String(v)); } return out; }
+// the record's version: a 53-bit fingerprint of its own cells (never its id), as the Sheet displays them
+function recFp_(row, width) {
+  const s = JSON.stringify(recCells_(row, width)); let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 'v' + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+// a record's version: its own cells, and its Listing cell when that has words (so a row never tied reads as it did before that column)
+function recVer_(tab, row) { const t = REC_TABS[tab], c = recCells_(row, t.width), b = t.bind ? String((row && row[t.bind - 1]) || '').trim() : '';
+  return b ? recFp_(c.concat([b]), t.width + 1) : recFp_(c, t.width); }
+function recIdOf_(tab, row) { const id = String((row && row[REC_TABS[tab].width]) || '').trim(); return REC_ID.test(id) ? id : ''; }
+// what a screen sends for a record it shows: its id (blank until the engine gives it one) and the version it read
+function recRef_(tab, row) { return { id: recIdOf_(tab, row), ver: recVer_(tab, row) }; }
+function recHome_(s) { const m = String(s || '').toLowerCase().replace(/street/g, 'st').replace(/[^a-z0-9 ]/g, ' ').match(/^\s*(\d+)\s+(\S+)(?:\s+(\S+))?/); return m ? m.slice(1).filter(Boolean).join(' ') : ''; }
+function recAccepted_(st) { st = String(st || ''); return /accept|mutual|pending|under contract/i.test(st) && !/not accepted|unaccepted/i.test(st); }
+function recWho_(r) { const t = String(r[2] || 'Offer'), m = /\(([^)]+)\)/.exec(t); return m ? m[1] : t.trim().split(/\s+/).slice(-1)[0]; }
+// Which listing an offer belongs to (R6, Dec 6 review). A listing is a home (its whole street address, unit and direction included, and
+// its city) and a transaction (the Listings row it was listed on: its tag, from the row's portal code, or from its address and city
+// when it has none yet). Only a listing with its portal code has a tag anyone writes: before its code, nothing is tied to it. Two rows of
+// one home with the same tag (the same portal code, or neither with one) can't be told apart: nothing counts for either until one gets
+// its own code. An offer counts for a listing only on a verified binding:
+//  - its Listing cell (Offers S) carries that listing's tag: tied when it was logged from that listing, or by Chris's tap; or
+//  - with no tag, its address names that home's whole street address and exactly its city (", WA" and a ZIP aside; or the City cell's
+//    words outside a bracket, "Bonney Lake (Tehaleh)" also being "Bonney Lake"), that home was listed only once, and the offer isn't
+//    dated before the listing's Listed date.
+// A Removed Listings row with its own portal code is still that home's earlier listing (its tag and date stay evidence; it's never on
+// the market); a Removed copy of a live listing (its tag, in any spelling) is set aside, and one without a code only marks its tag as once
+// there (old); either one on another Listed date says the home was listed before (prior), so no untied row binds by its address alone. A tag
+// that names no listing at all (its row deleted, or a code changed by hand) is never read as untied: the row is unclear until Chris
+// ties it.
+// Anything less is a candidate, never a match: an offer without a city, a city that only starts the same ("Bonney Lake Heights"), or a
+// home listed more than once (an old offer at the same address is never the new listing's). A candidate is shown and holds the
+// listing's saves and the ripple until it's tied; nothing is moved for it. Listings rows are one home only when street address and
+// city agree word for word, so a row never borrows another row's city.
+const REC_SHORT = { street: 'st', avenue: 'ave', av: 'ave', road: 'rd', drive: 'dr', lane: 'ln', court: 'ct', place: 'pl', boulevard: 'blvd', highway: 'hwy', parkway: 'pkwy', terrace: 'ter',
+  circle: 'cir', north: 'n', south: 's', east: 'e', west: 'w', northeast: 'ne', northwest: 'nw', southeast: 'se', southwest: 'sw', apartment: 'unit', apt: 'unit', suite: 'unit', ste: 'unit', washington: 'wa' };
+function recAddr_(s) { const out = []; String(s || '').toLowerCase().replace(/#/g, ' unit ').replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).forEach(w => { if (!w) return; w = REC_SHORT[w] || w;
+  if (!(w === 'unit' && out[out.length - 1] === 'unit')) out.push(w); }); return out.join(' '); }
+function recTok_(s) { const a = recAddr_(s); return a ? a.split(' ') : []; }
+function recPre_(x, y) { if (x.length > y.length) return false; for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false; return true; }   // y starts with x
+function recPlace_(c) { return c.filter((w, i) => w !== 'wa' && w !== 'usa' && w !== 'us' && !/^\d{5}$/.test(w) && !(/^\d{4}$/.test(w) && /^\d{5}$/.test(c[i - 1] || ''))); }   // city words only: never the state, a ZIP (or the +4 right after it) or the country
+const REC_GONE = /sold|closed|expired|withdrawn|cancel/i;   // a Listings status that is off the market
+function recTagIn_(s) { const m = /\bL-([a-z0-9]{8})\b/i.exec(String(s || '')); return m ? 'L-' + m[1].toLowerCase() : ''; }   // a listing tag written in a cell
+// a Listings row's transaction tag (A address, B city, H portal code): never the portal code itself, which is a sign-in. Without a code,
+// its address and city words (", WA" or a ZIP aside, so a respelled city is the same listing)
+function recTag_(r) { r = r || []; const code = String(r[7] || '').trim().toUpperCase();
+  return 'L-' + recFp_([code ? 'code ' + code : 'row ' + recAddr_(r[0]) + ' | ' + recPlace_(recTok_(r[1])).join(' ')], 1).slice(1, 9).padStart(8, '0'); }
+// a date cell as yyyy-mm-dd, whether it reads as a Date (the engine) or as the Sheet shows it (the screens); other words as written
+function recDay_(v) { const s = String(v == null ? '' : v).trim(); if (!s) return '';
+  const m = !(v instanceof Date) && /^(\d{4})-(\d\d)-(\d\d)(?:[ T]|$)/.exec(s); if (m) return m[1] + '-' + m[2] + '-' + m[3];   // "2026-12-06" or "2026-12-06 14:05" as written, the same in every browser
+  const d = v instanceof Date ? v : new Date(s.replace(/^(\d{4})-(\d\d)-(\d\d)$/, '$1/$2/$3')), p = n => String(n).padStart(2, '0');
+  return isNaN(d) ? s : d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
+function recCity_(x, y) { const n = Math.min(x.length, y.length); for (let i = 0; i < n; i++) if (x[i] !== y[i]) return false; return true; }   // a row's city agrees when every word matches as far as the shorter goes; a row without one agrees with any (it then binds only where its street address names one home)
+// the Listings tab (A address, B city, D status, H portal code) as homes: { a: street address words, c: city words, names: the city
+// as it may be written (exactly), tags: every listing of it (and Removed ones with their own code), rows: how many listings it has had,
+// dup: two live rows share a tag (the same row written twice, its code, Listed date, status, price and city alike, is one listing), coded: the tags made from
+// a portal code (the only ones written into a row), day: each listing's Listed date, pre: each listing's tag before its code, sig: its row as
+// written, old: the tags of Removed rows without a code, prior: a Removed row on another Listed date (an earlier listing), live: a
+// row not Removed, cur: its listings on the market, last: its latest listing not Removed (by Listed date), bad: the row of the listing it
+// is now when that row's own address and city disagree (recClash_; [A, B, kind]): such a home binds nothing until Chris fixes it }
+function recHomes_(listings, pool) { const out = [], gone = r => /removed/i.test(String((r || [])[3] || ''));   // live rows first: a Removed row is only evidence
+  (listings || []).filter(r => !gone(r)).concat((listings || []).filter(gone)).forEach(r => { r = r || []; let a = recEnd_(recTok_(r[0]), 2); const w = recTok_(r[1]), c = recPlace_(w), c2 = recPlace_(recTok_(String(r[1] || '').replace(/\([^)]*\)/g, ' ')));
+    if (a.length < 2 || /^address$/i.test(String(r[0]).trim())) return;
+    const clash = !gone(r) && recClash_(r);   // its own A and B disagree: while it's the home's listing now, the home binds nothing until Chris fixes the row
+    [w, c].some(v => v.length && a.length > v.length + 1 && recPre_(v, a.slice(a.length - v.length)) && (a = a.slice(0, a.length - v.length)));   // the city written in the address too, as the City column has it ("\u2026, Bonney Lake, WA") or as its city words
+    let h = out.filter(x => x.a.join(' ') === a.join(' ') && x.c.join(' ') === c.join(' '))[0];   // one home per street address and city exactly: a row without its city is never merged into one with a city (or the other way), so it never borrows one
+    const tag = recTag_(r), day = recDay_(r[8]), code = String(r[7] || '').trim(), st = String(r[3] || ''), sig = [st, r[2], r[1]].map(v => String(v || '').trim().toLowerCase()).join('|'), who = recSellers_(r[4]), near = x => x.live && recCould_(recRowAt_(r), x);   // near: a live home this row's street (or a shorter form of it) and city could be
+    const same = gone(r) && (h && h.tags.indexOf(tag) >= 0 ? h : out.filter(x => x.live && x.tags.indexOf(tag) >= 0)[0]);
+    if (same) { if ((code ? day && same.day[tag] !== day || recOthers_(who, same.who[tag]) : !(day && same.day[tag] === day && recSameSellers_(who, same.who[tag])))) same.prior = true; return; }   // a Removed copy of a live listing (its tag): set aside, and evidence of an earlier listing unless it's surely the same one (its code; without one, its Listed date) and its sellers don't differ
+    if (gone(r) && !code) { out.filter(x => x === h || near(x)).forEach(x => {   // its home, and each listed home its street and city could be
+        if (day && Object.keys(x.pre).some(t => x.pre[t] === tag && x.day[t] === day && recSameSellers_(who, x.who[t]))) return;   // the live row before its code: the same Listed date (never two blanks) and the same sellers, both named
+        if (x.old.indexOf(tag) < 0) x.old.push(tag); x.prior = true; }); return; }   // a Removed row without a code: never a home of its own; unless it's the live row before its code (same Listed date), evidence of an earlier listing
+    if (!h) out.push(h = { a: a, c: c, names: [c, c2].map(v => v.join(' ')).filter((v, i, l) => v && l.indexOf(v) === i), badT: {}, tags: [], rows: 0, dup: false, coded: [], day: {}, pre: {}, sig: {}, who: {}, old: [], prior: false, live: false, cur: [], last: '', at: '' });
+    if (clash) h.badT[tag] = [String(r[0]).trim(), String(r[1] || '').trim(), clash];   // badT: each listing (by tag) whose row's address and city disagree
+    if (gone(r)) { h.tags.push(tag); h.rows++; h.coded.push(tag); h.day[tag] = day; h.who[tag] = who; out.forEach(x => { if (x !== h && near(x)) x.prior = true; }); return; }   // an earlier listing with its own code (and history for each listed home it could be)
+    if (h.tags.indexOf(tag) < 0) { h.tags.push(tag); h.rows++; if (code) h.coded.push(tag); h.day[tag] = day; h.pre[tag] = recTag_([r[0], r[1]]); h.sig[tag] = sig; h.who[tag] = who; } else if (!(code && day && h.day[tag] === day && h.sig[tag] === sig)) h.dup = true;   // the same row written twice (code, Listed date, status, price and city all alike) is one listing
+    h.live = true; if (!REC_GONE.test(st) && h.cur.indexOf(tag) < 0) h.cur.push(tag);
+    if (!h.last || day >= h.at) { h.last = tag; h.at = day; } });   // the latest Listed date (a row without one counts as the oldest; a tie goes to the lower row)
+  out.forEach(h => { const l = recLive_(h); h.bad = (l ? [l] : h.cur.length ? h.cur : Object.keys(h.badT)).filter(t => h.badT[t]).map(t => h.badT[t]); });   // bad: the listing it is now disagrees with itself (an earlier listing's row never holds a clean new one); with no one listing now, any on the market
+  out.forEach(h => { h.n = (pool || listings || []).filter(r => recCould_(recRowAt_(r || []), h)).length; });   // n: every Listings row ever (Removed, copies, any spelling, any city; pool: the whole tab) that could be this home
+  return out; }
+// a Listings row's street read on its own, never with B's help: A up to its first comma (a unit after it kept; a state or ZIP at its end
+// set aside), so a city written in A never hides the street. null for a header or a row too short to read.
+function recRowAt_(r) { if (!r[0] || /^address$/i.test(String(r[0]).trim())) return null; const parts = String(r[0]).split(','); let k = 1; while (k < parts.length && /^\s*(#|(unit|apt|apartment|suite|ste)\b)/i.test(parts[k])) k++;
+  const s = recEnd_(recTok_(parts.slice(0, k).join(' ')), 2), b = String(r[1] || '');
+  return s.length < 2 ? null : { s: s, c: [recPlace_(recTok_(b)), recPlace_(recTok_(b.replace(/\([^)]*\)/g, ' ')))], unsure: (parts.length < 2 && !String(r[1] || '').trim()) || recLoose_(s) }; }   // c: its city in B (as written, and without a part in brackets); unsure: where its street ends and a city begins can't be told (no comma and no city in B, or recLoose_)
+// whether a Listings row's own address (A) and city (B) disagree, so neither can be trusted to say which home it is: the last city written
+// in A after the comma that ends its street isn't B's (a lot, space, unit or other number, a state or ZIP, and a part in brackets
+// (or country) set aside; Mt and Mount, Ft and Fort, St and Saint, Pt for Port or Point, Is, Pk, Hts, Hbr, Lk, Vly, Bch, Spgs, Ctr, Crk and Fed alike; a neighborhood before the city, or one part of B, is fine), a city in A is B's city without the direction it starts with ("\u2026, Wenatchee"
+// with East Wenatchee), a direction on its own between A's commas that a unit or B's city could take, or B's city starting with a
+// direction run into A with no comma before it ("#5-E Wenatchee" or "Unit 5 E Wenatchee" with East Wenatchee: that direction could be
+// the unit's or the street's). Such a listing binds nothing on any path (its address, a tag, a tie or the memory) until Chris fixes the
+// row. A county, "City of" or "Unincorporated" in B or in A's city parts is 'unsure': which city it is can't be proved, so it's held too.
+// A street that, with only a proved city (B's, at its end) set aside, doesn't end in a street type word and at most a direction and a
+// unit is 'run' too (recStreetOk_): "100 Main St Seattle" with Tacoma, or "100 Broadway", can't be told from a longer street.
+const REC_TOWN = { mount: 'mt', fort: 'ft', saint: 'st', port: 'pt', point: 'pt', island: 'is', park: 'pk', heights: 'hts', harbor: 'hbr', lake: 'lk', valley: 'vly', beach: 'bch', springs: 'spgs', center: 'ctr', creek: 'crk', federal: 'fed' };
+function recClash_(r) {   // '' when they agree; 'city' when A names another city; 'run' when where A's street ends can't be told; 'unsure' when which city can't be proved
+  const key = w => w.map(x => REC_TOWN[x] || x).join('');   // a city's words as one key (SeaTac and Sea-Tac alike)
+  const place = x => { const w = recPlace_(recTok_(String(x || '').replace(/\([^)]*\)/g, ' ')));   // a part's city words: a part in brackets, a state, ZIP or country set aside
+    return (w.length > 1 || w[0] !== 's') && w.every(v => ['wash', 'state', 'united', 'states', 'of', 'america', 'u', 's', 'a'].indexOf(v) >= 0) ? [] : w; };
+  const B = String(r[1] || ''), A = String(r[0] || ''), parts = A.split(','); let k = 1; while (k < parts.length && /^\s*(#|(unit|apt|apartment|suite|ste)\b)/i.test(parts[k])) k++;
+  const bk = place((/\(([^)]*)\)/.exec(B) || [])[1] || ''), b0 = B.split(/,|\s-\s|\//).map(place).filter(w => w.length), bp = b0.length ? b0 : bk.length ? [bk] : []; if (!bp.length) return recStreetOk_(recEnd_(recTok_(parts.slice(0, k).join(' ')), 2)) ? '' : 'run';   // B's city parts ("Bonney Lake, Tehaleh", "Puyallup - South Hill", "East Wenatchee/Douglas")
+  if ([B].concat(parts.slice(k)).some(x => (w => w.some((v, i) => /^(county|co|cnty|cty|unincorporated)$/.test(v) || (v === 'city' && w[i + 1] === 'of')))(recTok_(x)))) return 'unsure';   // a county, "City of" or "Unincorporated" in its city: which city it is can't be proved, so it's held
+  const bs = [[].concat.apply([], bp)].concat(bp), names = bs.concat([bk]).filter(v => v.length).map(key);   // B whole, each of its parts, or only the part in brackets ("Bonney Lake (Tehaleh)")
+  const s = recEnd_(recTok_(parts.slice(0, k).join(' ')), 2), lone = x => (w => w.length === 1 && REC_DIRS.test(w[0]))(place(x)), dir = bs.some(v => REC_DIRS.test(v[0]));
+  if (parts.slice(k).some(lone) && (s.indexOf('unit') >= 0 || dir)) return 'run';   // a direction on its own between commas: the street's only when there's no unit and no city starting with one it could be ("4242 Practice Ln, E" in Bonney Lake)
+  const cs = parts.slice(k).map(place).map(w => (i => i > 0 ? w.slice(0, i) : w)(w.findIndex(x => /\d/.test(x) || /^(unit|lot|space|spc|sp|bldg|building|fl|floor|rm|room|no|trlr|trailer)$/.test(x)))).filter(w => w.length && !w.some(x => /\d/.test(x)) && !(w.length === 1 && w[0].length < 3)
+    && !/^(#|unit|lot|space|spc|sp|bldg|building|fl|floor|rm|room|no|trlr|trailer|upper|lower|rear|front|back|adu|ph|penthouse|basement|bsmt|cottage)$/.test(w[0]));   // the city parts after A's street (a unit, lot or other number after a city in the same part cut off: "\u2026, Seattle #5")
+  const segs = A.split(',').filter(x => place(x).length), last = place(segs[segs.length - 1]).join(' '), full = recEnd_(recTok_(A), 2);
+  const ran = (w, v) => w.length > v.length + 1 && recPre_(v, w.slice(w.length - v.length));   // words that end in a city with more before them
+  const st = (w => { for (let n = w.length - 2; n > 0; n--) if (names.indexOf(key(w.slice(w.length - n))) >= 0) return w.slice(0, w.length - n); return w; })(s);   // its street with only a city proved set aside: B's city, if A's street ends with it (a one-letter direction left right before it could be the city's: "100 Main St W Richland" with Richland, so it's held; NE, SW and the like never start a city)
+  return (cs.length > 0 && names.indexOf(key(cs[cs.length - 1])) < 0 && names.indexOf(key([].concat.apply([], cs))) < 0)   // the city A ends with isn't B's
+    || cs.some(c => names.indexOf(key(c)) < 0 && bs.some(v => REC_DIRS.test(v[0]) && v.length > 1 && key(c) === key(v.slice(1)))) ? 'city'   // B's city without its direction
+    : dir && bs.some(v => REC_DIRS.test(v[0]) && (ran(s, v) || (ran(full, v) && !(segs.length > 1 && last === v.join(' '))))) || !recStreetOk_(st) || (st.length < s.length && /^[nsew]$/.test(st[st.length - 1])) ? 'run' : ''; }   // B's city, starting with a direction, run into A with no comma before it
+// whether a street's words end where a street ends: its street type words together (St, Ave, Rd, Way, Trail..., or a pair such as
+// "Ave Ct" or "Loop Rd"; a "St" right after its number, as in St Paul Ave, aside; never after a direction, as "E St" is a street), never after other words that follow a
+// numbered street ("320th Federal Way", "320 Federal Way"), then at most a route number after Hwy or SR, a direction (N.E. with its dots too) and a unit,
+// lot, space or building (a number or one letter, then at most one more: "Unit 5 E", "#5-A", "Space 12"). Like recLoose_, but no other
+// words, so a city left in it ("100 Main St Seattle", "100 Main St Federal Way") or a street with no type ("100 Broadway") can't be
+// told from a longer street, and its listing is held. (A city run into a street with no type of its own and no number, "100 Main
+// University Place", reads as a street named that: where it ends can't be told without the comma.)
+function recStreetOk_(s) { const ty = w => REC_TYPES.test(w) || /^(trail|square|route|sr)$/.test(w), first = REC_DIRS.test(s[1] || '') ? 2 : 1;
+  let at = s.map((w, i) => i && ty(w) ? i : -1).filter(i => i >= 0); if (at.length > 1 && at[0] === 1 && s[1] === 'st') at = at.slice(1);
+  if (!at.length || at[at.length - 1] - at[0] !== at.length - 1 || s.slice(first, at[0] - 1).some(w => /^\d+(st|nd|rd|th)?$/.test(w))) return false;
+  const t = at[at.length - 1]; let j = t + 1; if (/^(hwy|route|sr)$/.test(s[t]) && /^\d+$/.test(s[j] || '')) j++;
+  if (REC_DIRS.test(s[j] || '')) { j++; if (/^[ns]$/.test(s[j - 1]) && /^[ew]$/.test(s[j] || '')) j++; }
+  if (/^(lot|space|spc|sp|bldg|building|trlr|trailer)$/.test(s[j] || '') && s[j + 1] === 'unit') j++;   // "Space #12" (# reads as unit)
+  if (/^(unit|lot|space|spc|sp|bldg|building|trlr|trailer)$/.test(s[j] || '') && /\d|^[a-z]$/.test(s[j + 1] || '')) { j += 2; if (/^([a-z]|\d+)$/.test(s[j] || '') && /\d/.test(s[j - 1] + (s[j] || ''))) j++; }
+  return j === s.length; }
+// whether an address names a city after the comma that ends its street
+function recCityIn_(s) { const t = recTok_(s), p = recRowAt_([s, '']); return !!(p && recPre_(p.s, t) && recPlace_(t.slice(p.s.length)).length); }
+// a street's words without a state, ZIP (or its +4) or country at their end, never fewer than min words
+function recEnd_(s, min) { s = s.slice(); while (s.length > min) { const w = s[s.length - 1]; if (s[s.length - 2] !== 'unit' && (w === 'wa' || w === 'usa' || w === 'us' || /^\d{5}$/.test(w) || (/^\d{4}$/.test(w) && /^\d{5}$/.test(s[s.length - 2] || '')))) s.pop(); else break; } return s; }   // (a unit's own number is never a ZIP)
+// whether a street's words may run into a city: no street type, or more words after its last one than a direction and a unit
+function recLoose_(s) { let li = -1; s.forEach((w, i) => { if (i && REC_TYPES.test(w)) li = i; }); if (li < 0) return true; const tail = s.slice(li + 1); let j = 0;
+  if (REC_DIRS.test(tail[j] || '')) j++; if (tail[j] === 'unit' && tail[j + 1]) j += 2; return j < tail.length; }
+// whether a row (recRowAt_) could be home h, on any spelling: the same house number, the street's name words of one inside the other's
+// (a street type, a direction or city words more or less, in any order), and no unit that clearly differs (recUnitFits_). Its city is
+// never used to rule a row out (a city can be written many ways). A direction rules a row out only when both sides state it clearly:
+// the row is not unsure (recRowAt_), the home's street is not loose (recLoose_) and the home has a city; otherwise "North Bend" could read as n.
+const REC_DIRS = /^(n|s|e|w|ne|nw|se|sw)$/, REC_TYPES = /^(st|ave|rd|ln|dr|ct|pl|blvd|hwy|pkwy|ter|cir|way|loop|trl|sq)$/;
+function recCould_(p, h) { if (!p) return false;
+  const part = t => { const o = { num: t[0], name: [], dir: [], unit: [] }; for (let i = 1; i < t.length; i++) { const w = t[i]; if (w === 'unit') { o.unit = t.slice(i + 1); break; } else if (REC_DIRS.test(w)) o.dir.push(w); else if (!REC_TYPES.test(w)) o.name.push(w); } return o; };
+  const x = part(p.s), y = part(h.a), trim = u => recTrim_(u, p.c || []), sub = (u, v) => u.every(w => v.indexOf(w) >= 0), fits = (u, v) => !u.length || !v.length || (sub(u, v) && sub(v, u)), clear = !p.unsure && !recLoose_(h.a) && h.c.length;   // a direction rules a row out only when both sides state it clearly; a unit only when both are one clean word
+  return x.num === y.num && (sub(x.name, y.name) || sub(y.name, x.name)) && recUnitFits_(trim(x.unit), recHomeUnit_(h)) && (!clear || fits(x.dir, y.dir)); }
+// whether two units (the words after "unit", "#" or "Apt"; a Listings row's own city in B set aside from its end) could be one: two units each written as one clean word
+// differ unless they're the same word or the same number written with a leading zero (1 and 5, 5 and 5A, 5A and 5B, B1 and B10, A and B
+// differ; 05 and 5 could be one). A unit written in parts ("5-A", "5 A", or other words after it: a building, a city with no comma) could be
+// any unit, so the home holds.
+// Two units that could be one are only ever a maybe: never taken as the same unit, and nothing is moved for it.
+// a home's unit as its Listings row has it, with any state, ZIP or its own city left at the end of A set aside
+function recHomeUnit_(h) { const i = h.a.indexOf('unit'); return i < 0 ? [] : recTrim_(h.a.slice(i + 1), [h.c].concat(h.names.map(n => n.split(' ')))); }
+// a unit's words with a state, ZIP or country and then one of its own city's spellings (cities) set aside from their end
+function recTrim_(u, cities) { u = recEnd_(u, 1); const c = cities.filter(c => c.length && u.length > c.length && recPre_(c, u.slice(u.length - c.length)))[0]; return c ? u.slice(0, u.length - c.length) : u; }
+function recUnitFits_(u, v) { if (!u.length || !v.length || u.length > 1 || v.length > 1 || u[0] === v[0]) return true;
+  const n = /^([a-z]*)(\d+)([a-z]*)$/, a = n.exec(u[0]), b = n.exec(v[0]);
+  return !!(a && b && a[1] === b[1] && +a[2] === +b[2] && a[3] === b[3]); }
+// the listing a home is now: its one listing on the market, or its last one when none is; '' when two are on the market
+function recLive_(h) { return h.dup ? '' : h.cur.length === 1 ? h.cur[0] : h.cur.length ? '' : h.last; }
+// whose a row is (s: its address; tag: its Listing cell's tag, if any): { h, tag } a verified binding to one listing of home h;
+// { cand: [homes], loose: [homes] } homes it could be, never counted (loose: those only by a unit written another way, or run into a city that starts with a direction; cut: those of them by the second); {} none. A shorter street address (no direction or unit) fits nothing.
+function recOwner_(homes, s, tag) { const t = recTok_(s); if (t.length < 2) return {};
+  let st = homes.filter(h => recPre_(h.a, t) && t[h.a.length] !== 'unit'); const top = Math.max.apply(null, [0].concat(st.map(h => h.a.length))); st = st.filter(h => h.a.length === top);
+  const oc = h => recPlace_(t.slice(h.a.length)).join(' '), cf = h => !oc(h) || h.names.some(n => recCity_(n.split(' '), oc(h).split(' '))), fit = h => cf(h) && !odd(h);   // nothing after the street, or a city that agrees
+  const odd = h => !unitOf(h.a).length && String(s).indexOf(',') >= 0 && !!p && p.s.length === h.a.length + 1 && recPre_(h.a, p.s) && REC_DIRS.test(p.s[h.a.length]);   // odd: a home without a unit whose street a comma ends one direction past ("100 Main St E, Wenatchee" for 100 Main St in East Wenatchee): never bound, held
+  const p = recRowAt_([s, '']), unitOf = a => { const i = a.indexOf('unit'); return i < 0 ? [] : a.slice(i + 1); }, dirs = a => a.slice(1, a.indexOf('unit') < 0 ? a.length : a.indexOf('unit')).filter(w => REC_DIRS.test(w)), cw = p && recPre_(p.s, t) ? recPlace_(t.slice(p.s.length)) : [];
+  if (p && cw.length) p.c = [cw];   // the city after its comma is its own city (set aside from its unit's end)
+  const may = () => homes.filter(h => (st.indexOf(h) < 0 || (!fit(h) && cw.length && p && p.s.length > h.a.length)) && p && recCould_(p, h) && (!cw.length || !h.c.length || h.names.some(n => recCity_(n.split(' '), cw)))
+      && (u => { const v = recHomeUnit_(h); return u.length && v.length && !(u.length === 1 && v.length === 1 && u[0] === v[0]); })(recTrim_(unitOf(p.s), p.c || []))
+      && (x => { const y = dirs(h.a); return !x.length || !y.length || x.join(' ') === y.join(' '); })(dirs(p.s)));   // a unit written another way ("5-A" or "5 A" for 5A, "05" for 5) in a city that agrees (after a comma, also a home whose street the row's runs past), no direction before the unit that differs: the homes it could be, never a match by itself
+  const dfc = h => !!unitOf(h.a).length && REC_DIRS.test(oc(h).split(' ')[0]), lonely = x => x.split(',').some(y => (w => w.length === 1 && REC_DIRS.test(w[0]))(recPlace_(recTok_(y)))), lone = lonely(String(s).split(',').slice(1).join(',')),   // a direction on its own between commas ("Unit 5, E, Wenatchee", "East" or "E." alike) could be the unit's
+      sure = h => !dfc(h) || (!!p && String(s).indexOf(',') >= 0 && !lone && p.s.join(' ') === h.a.join(' '));
+  // sure: a unit home whose city starts with a direction (East Wenatchee) reads a record's street only to a comma that ends it there ("#5-E Wenatchee",
+  // "Unit 5 East, Wenatchee" or "#5-East Wenatchee" could be unit 5E), never a lone direction between commas ("Unit 5, E, Wenatchee"); on every path (a tag or a tie never settles it). A home whose own Listings row
+  // contradicts itself (bad: recClash_) is never bound at all: its rows are only ever candidates until Chris fixes the row.
+  const cut = st.filter(h => cf(h) && (odd(h) || !sure(h))), loose = m => m.concat(cut.filter(h => m.indexOf(h) < 0));   // cut: homes it could be only by a direction that could be the street's, the unit's or the city's; with the unit maybes, never bound (rewritten, never tied)
+  const b = recNamed_(homes, tag);   // tied to a listing: that one, when the row's own address doesn't say otherwise (a unit written another way does: never bound, even by a tag)
+  if (b.length) return b.length === 1 && !b[0].dup && !b[0].bad.length && st.indexOf(b[0]) >= 0 && fit(b[0]) && sure(b[0]) ? { h: b[0], tag: tag } : { cand: b, loose: loose(may()).filter(h => b.indexOf(h) >= 0), cut: cut.filter(h => b.indexOf(h) >= 0) };
+  if (tag) { const c0 = st.filter(h => fit(h) || cut.indexOf(h) >= 0), maybe = may().filter(h => c0.indexOf(h) < 0), c = c0.concat(maybe); return c.length ? { cand: c, loose: loose(maybe), cut: cut } : {}; }   // a tag no listing has now is never read as untied: the homes it could be, never a match
+  const exact = st.filter(h => !h.bad.length && oc(h) && fit(h) && h.names.indexOf(oc(h)) >= 0 && sure(h));
+  if (exact.length === 1 && exact[0].n === 1 && exact[0].rows === 1 && !exact[0].prior && !exact[0].dup) return { h: exact[0], tag: exact[0].tags[0] };   // by address only for a home with exactly one Listings row ever, in any spelling
+  const c0 = st.filter(h => exact.indexOf(h) >= 0 || !h.c.length || fit(h) || cut.indexOf(h) >= 0), maybe = may().filter(h => c0.indexOf(h) < 0), cand = c0.concat(maybe);   // no city, or one that only starts the same
+  return cand.length ? { cand: cand, loose: loose(maybe), cut: cut.filter(h => cand.indexOf(h) >= 0) } : {}; }   // loose: those it could be only by a unit written another way, never taken as the home's own
+// the homes a listing tag names; none for a tag no listing has now
+// sellers as name words ("John & Mary Smith": john, mary, smith); two sellers differ only when both are named and share no name word
+function recSellers_(v) { return String(v || '').toLowerCase().replace(/&/g, ' ').replace(/[^a-z0-9]+/g, ' ').split(' ').filter(w => w.length > 1 && w !== 'and'); }
+function recOthers_(x, y) { return !!(x && y && x.length && y.length && !x.some(w => y.indexOf(w) >= 0)); }   // evidence they differ (sets history, never collapses)
+function recSameSellers_(x, y) { return !!(x && y && x.length && y.length && x.slice().sort().join(' ') === y.slice().sort().join(' ')); }   // evidence they're the same: both named, the same name words
+function recNamed_(homes, tag) { return tag ? homes.filter(h => h.tags.indexOf(tag) >= 0) : []; }
+// a row (when: its date) dated before listing cur of home h was listed
+function recBefore_(h, cur, when) { const d = h ? h.day[cur] : '', w = recDay_(when); return !!(d && /^\d{4}-\d\d-\d\d$/.test(d) && /^\d{4}-\d\d-\d\d$/.test(w) && w < d); }
+// an untied row received before the listing it could be was listed, at a home listed more than once: an earlier listing's
+function recEarlier_(h, cur, when) { return !!h && (h.rows > 1 || h.prior) && recBefore_(h, cur, when); }
+// a Deals row's date for that rule: the earliest of Updated, Contract date and Closing date (a re-saved old deal keeps its contract date)
+function recDealDay_(r) { return [(r || [])[0], (r || [])[7], (r || [])[8]].map(recDay_).filter(d => /^\d{4}-\d\d-\d\d$/.test(d)).sort()[0] || ''; }
+// what Chris is told about a home whose own Listings row contradicts itself (recClash_)
+function recBadSay_(h) { const x = h.bad[0]; return 'The Listings tab has ' + x[0] + ((w => (w.length === 1 && w[0] === 's') || w.some(v => ['wash', 'state', 'united', 'states', 'of', 'america', 'u', 's', 'a'].indexOf(v) < 0))(recPlace_(recTok_(x[1]))) ? ' with the city ' + x[1] : ' with no city') + (x[2] === 'run' ? ', and I can\u2019t tell where its street ends and its city begins' : x[2] === 'unsure' ? ', and I can\u2019t be sure which city it\u2019s in' : ', and they don\u2019t agree'); }
+// the listing a screen shows, from its own Listings address (and city, when it gives one): { h } or { amb: [homes] } or {}
+function recListing_(homes, address) { const t = recTok_(address);
+  let st = homes.filter(h => h.live && recPre_(h.a, t) && t[h.a.length] !== 'unit'); const top = Math.max.apply(null, [0].concat(st.map(h => h.a.length))); st = st.filter(h => h.a.length === top);
+  const sc = h => recPlace_(t.slice(h.a.length)).join(' '), named = st.filter(h => sc(h) && h.names.indexOf(sc(h)) >= 0), use = named.length ? named : st.filter(h => !sc(h));
+  return use.length === 1 ? { h: use[0] } : use.length ? { amb: use } : {}; }
+// the listing a screen shows (recListing_), where the screen's street (the Desk's street alone, or the Office's A; a unit after a comma kept) can also be a row that disagrees
+// with itself: that row's home when nothing else is; never a clean listing in its place, and fail closed (amb) when both are on the market
+function recWant_(homes, address) { return (w => { if (w.amb) return w; const b = homes.filter(h => h.live && h.bad.length && h.bad.some(x => ((recRowAt_([x[0], '']) || {}).s || []).join(' ') === ((recRowAt_([address, '']) || {}).s || []).join(' ')));   // a row that disagrees whose street (A to its first comma) is the screen's address: the Desk's street alone
+    const bm = b.filter(h => h.cur.length);   // (an earlier listing's row off the market never holds a clean listing on it)
+    return !b.length || (w.h && b.indexOf(w.h) >= 0) ? w : w.h ? (bm.length ? { amb: [w.h].concat(bm) } : w) : b.length === 1 ? { h: b[0] } : { amb: b }; })(recListing_(homes, address)); }
+// the offers that count for a listing (rows: the Offers tab with its header): { at, odd, tie } row indexes, cur (the listing's tag,
+// which a tie writes), and err when a save must wait. odd: offers that could be this listing's (shown, never counted); tie: those of
+// them a tie would make this listing's (its tag, and nothing in the offer's own address against it).
+function recOffersOn_(rows, address, listings) { const homes = recHomes_(listings), want = recWant_(homes, address), A = String(address || '').trim(), bi = REC_TABS.Offers.bind - 1;
+  if (recTok_(address).length < 2) return { at: [], odd: [], err: 'This doesn\u2019t say which home.' };
+  if (want.amb) return { at: [], odd: [], err: want.amb.some(h => h.bad.length) ? recBadSay_(want.amb.filter(h => h.bad.length)[0]) + ', so I can\u2019t tell which listing ' + A + ' is. Fix the address or city on the Listings tab, then refresh.' : want.amb.some(h => !h.c.length) ? 'A Listings row for ' + A + ' has no city, so I can\u2019t tell which listing it is. Add the city (or remove the extra row) in the Listings tab, then refresh.'
+    : 'More than one listing matches ' + A + '. Make the addresses in the Listings tab tell them apart (unit or city), then refresh.' };
+  const t0 = recTok_(address), at = [], odd = [], unit = [], ran = [], held = [], live = r => r[1] && !/withdrawn|rejected|expired/i.test(String(r[9] || ''));
+  if (!want.h) { const longer = homes.filter(h => h.live && t0.length < h.a.length && recPre_(t0, h.a));   // the screen's address is a shorter form of a listing's
+    for (let i = 1; i < (rows || []).length; i++) { const r = rows[i] || []; if (live(r) && recTok_(r[1])[0] === t0[0]) odd.push(i); }
+    return { at: [], odd: odd, err: longer.length ? 'The Listings tab has ' + A + ' with more to its address (direction or unit). Use the whole address here, then refresh.'
+      : 'There\u2019s no listing for ' + A + ' in the Listings tab, so no offer can be tied to it. Add it there, then refresh.' }; }
+  const L = want.h, cur = recLive_(L), tie = [], later = [];   // later: offers a tie will make this listing's once it has its portal code
+  if (L.dup) return { at: [], odd: [], tie: [], err: 'Two Listings rows for ' + A + ' have the same portal code (or neither has one yet), so I can\u2019t tell this listing from the earlier one. Give this listing its own portal code in the Listings tab, then refresh.' };
+  const can = L.c.length && L.coded.indexOf(cur) >= 0;   // only a listing with its portal code is tied to
+  if (!cur) return { at: [], odd: [], tie: [], err: 'Two Listings rows for ' + A + ' are on the market. Mark the old one Sold, Withdrawn or Removed, then refresh.' };
+  if (L.bad.length) return { at: [], tie: [], err: recBadSay_(L) + ', so I can\u2019t tie or count any offer for it. Fix the address or city on the Listings tab, then refresh.',   // its own row contradicts itself: nothing binds it
+    odd: (rows || []).map((r, i) => i && r && live(r) ? i : 0).filter(i => { if (!i) return false; const tg = recTagIn_(rows[i][bi]), o = recOwner_(homes, rows[i][1], tg); return !(tg && L.tags.indexOf(tg) >= 0 && tg !== cur) && !(o.cand && !tg && recEarlier_(L, cur, rows[i][0])) && (o.cand ? o.cand.indexOf(L) >= 0 : !o.h && recTok_(rows[i][1])[0] === L.a[0]); }) };   // its offers shown (never counted), so the screen says why
+  for (let i = 1; i < (rows || []).length; i++) { const r = rows[i] || []; if (!live(r)) continue;
+    const tg = recTagIn_(r[bi]), o = recOwner_(homes, r[1], tg);
+    if (o.h === L) { if (o.tag !== cur) continue;   // tied to an earlier listing of this home: that listing's history, never this one's
+      if (tg || !recBefore_(L, cur, r[0])) at.push(i); else { odd.push(i); (can ? tie : later).push(i); } }   // untied and dated before this listing: nothing says it's this one's
+    else if (o.cand && o.cand.indexOf(L) >= 0 && !tg && recEarlier_(L, cur, r[0])) continue;   // untied, and received before this listing was listed: an earlier one's
+    else if (o.cand ? o.cand.indexOf(L) >= 0 : !o.h && recTok_(r[1])[0] === L.a[0]) { odd.push(i); if ((o.cut || []).indexOf(L) >= 0) ran.push(i); else if ((o.loose || []).indexOf(L) >= 0) unit.push(i); else if (tg && tg === cur && o.cand && o.cand.length === 1 && o.cand[0] === L) held.push(i); if (recOwner_(homes, r[1], cur).h === L) (can ? tie : later).push(i); } }   // could be this listing's, or has its number and fits none (unit: only by a unit written another way)
+  const fix = odd.filter(i => tie.indexOf(i) < 0 && later.indexOf(i) < 0 && unit.indexOf(i) < 0 && ran.indexOf(i) < 0 && held.indexOf(i) < 0), who = l => l.map(i => recWho_(rows[i])).join(', ');
+  const one = (l, how, fix) => l.length ? 'The ' + (l.length > 1 ? 'offers from ' : 'offer from ') + who(l) + ' ' + how(l.length > 1) + ', so a tie won\u2019t settle ' + (l.length > 1 ? 'them' : 'it') + '. If ' + (l.length > 1 ? 'they\u2019re' : 'it\u2019s') + ' this listing\u2019s, ' + fix + '.' : '';
+  const plain = [one(unit, m => m ? 'write the unit another way' : 'writes the unit another way', 'write the unit as ' + A + ' does' + (unit.every(i => recCityIn_(rows[i][1])) ? '' : ' and add the city after a comma')), one(ran, m => m ? 'don\u2019t show whether the direction in them belongs to the street, the unit or the city' : 'doesn\u2019t show whether the direction in it belongs to the street, the unit or the city', 'write the address as the Listings tab has it, with a comma before the city'), one(held, m => m ? 'carry this listing\u2019s tag, but their addresses aren\u2019t this listing\u2019s' : 'carries this listing\u2019s tag, but its address isn\u2019t this listing\u2019s', 'make its address and the Listings tab agree')].filter(Boolean).join(' ');   // the same advice the engine gives
+  return { at: at, odd: odd, tie: tie, cur: can ? cur : '', err: !L.c.length ? 'Add the city for ' + A + ' in the Listings tab, then refresh.'   // a listing without its city isn't a whole address: shown, never saved
+    : !can && odd.length ? [later.length ? 'The Offers tab has ' + who(later) + ' that I can\u2019t tie to ' + A + ' until it has its portal code (it\u2019s made when you launch). Add the code in the Listings tab, then tie ' + (later.length > 1 ? 'them.' : 'it.') : 'Add the portal code for ' + A + ' in the Listings tab when you launch.',
+      fix.length ? 'The Offers tab has ' + who(fix) + ' under an address that isn\u2019t quite this listing\u2019s. Make it match the Listings tab (unit and city too), then refresh.' : '', plain].filter(Boolean).join(' ')   // only the offers a tie will settle are named for one
+    : [tie.length ? 'The Offers tab has ' + who(tie) + ' that I can\u2019t tie to this listing on my own. If they\u2019re this listing\u2019s, tap \u201cTie to this listing\u201d on each one, then save again.' : '',
+      fix.length ? 'The Offers tab has ' + who(fix) + ' under an address that isn\u2019t quite this listing\u2019s. Make it match the Listings tab (unit and city too), then refresh.' : '', plain].filter(Boolean).join(' ') }; }
+// whether a row (s: its address; tag: a listing tag it carries) counts for the listing a screen shows, by the same rule as the engine
+function recCounts_(listings, address, s, tag, when) { const homes = recHomes_(listings), want = recWant_(homes, address); if (!want.h || !want.h.c.length) return false;
+  const o = recOwner_(homes, s, tag || ''), cur = recLive_(want.h); return o.h === want.h && o.tag === cur && (!!tag || !recBefore_(want.h, cur, when)); }
+// Find the record a screen means. By id when it has one; otherwise the one row whose words are exactly what the screen read.
+function recFind_(tab, rows, ref) {
+  const t = REC_TABS[tab]; if (!t || !ref || typeof ref.ver !== 'string' || typeof ref.id !== 'string') return { err: 'changed' };
+  const hits = [], blank = recFp_([], t.width);   // a blank row is never a record, so a screen that lost its row can't land in an empty one
+  if (ref.ver === blank) return { err: 'changed' };
+  if (ref.id) { for (let i = 1; i < rows.length; i++) if (String((rows[i] || [])[t.width] || '').trim() === ref.id) hits.push(i);
+    if (hits.length !== 1) return { err: hits.length ? 'twice' : 'changed' };
+    return recVer_(tab, rows[hits[0]]) === ref.ver ? { at: hits[0] } : { err: 'changed' }; }
+  for (let i = 1; i < rows.length; i++) if (recVer_(tab, rows[i]) === ref.ver) hits.push(i);
+  return hits.length === 1 ? { at: hits[0] } : { err: hits.length ? 'same' : 'changed' };
+}
+function recText_(s, n) { return String(s == null ? '' : s).replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim().slice(0, n); }
+// req: what the screen asked; tabs: { [tab]: display values, header first; Listings for an offer }; ctx: { who, now (the save's time, as text) }.
+// Gives { ok: false, code, reason } (nothing to write), or { ok: true, tab, cells: [{ at, col, value, text }], targets, hub, what }.
+// cells: at = index in rows (Sheet row = at + 1), col = 1-based column; text = keep as typed (never a formula).
+function recPlan_(req, tabs, ctx) {
+  const no = (code, reason) => ({ ok: false, code: code, reason: reason || REC_CHANGED });
+  const who = recText_(ctx && ctx.who, 40).replace(/[^\p{L} .'\u2019-]/gu, '') || 'Agent';
+  const tab = REC_KINDS[req && req.kind]; if (!tab) return no('kind', 'That isn\u2019t something this can save.');
+  const rows = (tabs && tabs[tab]) || [];
+  const one = ref => { const f = recFind_(tab, rows, ref); if (!f.err) return { at: f.at, r: rows[f.at] };
+    return { bad: f.err === 'same' ? no('same', 'Two rows in ' + tab + ' read exactly the same, so I can\u2019t tell which one you meant. Remove the extra one in the Sheet, then refresh.') : no(f.err === 'twice' ? 'twice' : 'changed') }; };
+  const done = (cells, targets, what, hub) => ({ ok: true, tab: tab, cells: cells, targets: targets, what: what, hub: hub || null });
+  if (req.kind === 'bind') {   // Chris says an offer the screen showed as unclear is this listing's: its Listing cell gets the listing's tag
+    const on = recOffersOn_(rows, req.address, tabs.Listings), bc = REC_TABS.Offers.bind; if (!on.cur) return no('home', on.err);
+    if (String(req.tag || '') !== on.cur) return no('changed');   // the listing was relisted (or changed) since the screen loaded
+    const f = one(req.ref); if (f.bad) return f.bad; if (on.tie.indexOf(f.at) < 0) return no('changed');   // only an offer shown as unclear here, which the tie makes this listing's
+    const was = String(f.r[bc - 1] || '').trim(), wt = recTagIn_(was);
+    if (was && (!wt || recNamed_(recHomes_(tabs.Listings), wt).length)) return no('kind', 'That offer\u2019s Listing cell already says something. Clear it in the Offers tab if it\u2019s wrong, then refresh.');   // never over another tie (one naming no listing now may be replaced)
+    return done([{ at: f.at, col: bc, value: String(req.address || '').trim() + ' \u00b7 ' + on.cur, text: true }], [f.at], 'Offer tied to ' + String(req.address || '').trim() + ': ' + recWho_(f.r));
+  }
+  if (req.kind === 'offer') {
+    const on = recOffersOn_(rows, req.address, tabs.Listings), k = recHome_(req.address); if (on.err) return no('home', on.err);   // never another listing's offer
+    const live = on.at, seen = Array.isArray(req.seen) ? req.seen : [];
+    if (!seen.length || seen.length !== live.length) return no('changed');   // an offer was logged, withdrawn or moved since the screen loaded
+    const at = []; for (let i = 0; i < seen.length; i++) { const f = one(seen[i]); if (f.bad) return f.bad; if (live.indexOf(f.at) < 0 || at.indexOf(f.at) >= 0) return no('changed'); at.push(f.at); }
+    let acc = -1; if (req.accept) { const f = one(req.accept); if (f.bad) return f.bad; if (at.indexOf(f.at) < 0) return no('changed'); acc = f.at;
+      if (at.some(i => i !== acc && recAccepted_(rows[i][9]))) return no('changed'); }   // another offer is already marked accepted
+    const cells = [], moves = [];
+    at.forEach(i => { const st = String(rows[i][9] || '');
+      const to = acc >= 0 ? (i === acc ? 'Accepted' : /^received|^countered/i.test(st) ? 'Not accepted' : st) : (recAccepted_(st) || /not accepted/i.test(st) ? 'Received' : st);
+      if (to !== st) { cells.push({ at: i, col: 10, value: to }); moves.push(recWho_(rows[i]) + ' \u2192 ' + to); } });
+    if (!cells.length) return no('changed');   // nothing would change: the screen is out of date
+    const what = acc >= 0 ? 'offer accepted' : 'offers reopened';
+    return done(cells, at, what + ': ' + moves.join('; '), ['offer-status:' + k, what, moves.join('; ')]);
+  }
+  const f = one(req.ref); if (f.bad) return f.bad;
+  if (req.kind === 'mchange') {
+    if (req.status === 'Approved') return done([{ at: f.at, col: 5, value: 'Approved' }], [f.at], 'Marketing change approved: ' + recText_(f.r[2], 60));
+    const note = recText_(req.note, 1000); if (req.status !== 'Redo' || !note) return no('kind', 'Say what should change.');
+    return done([{ at: f.at, col: 4, value: (String(f.r[3] || '') + ' \u00b7 ' + who + ': ' + note).replace(/^ \u00b7 /, '').slice(0, 4000), text: true }, { at: f.at, col: 5, value: 'Redo' }], [f.at], 'Marketing change sent back: ' + recText_(f.r[2], 60));
+  }
+  if (req.kind === 'review') {
+    if (req.undo === true) return done([{ at: f.at, col: 14, value: 'Undo' }], [f.at], 'Improvement undo: ' + recText_(f.r[2], 60));
+    if (!REC_CALLS.test(String(req.call || ''))) return no('kind', 'That isn\u2019t one of the choices.');
+    return done([{ at: f.at, col: 10, value: String(req.call) }, { at: f.at, col: 11, value: recText_(req.note, 1000), text: true }], [f.at], 'Improvement ' + req.call + ': ' + recText_(f.r[2], 60));
+  }
+  // answer: a seller's question, answered (or an auto-answer fixed) in the agent's words
+  const text = recText_(req.text, 2000); if (!text) return no('kind', 'Write the answer first.');
+  return done([{ at: f.at, col: 7, value: text, text: true }, { at: f.at, col: 8, value: who }, { at: f.at, col: 9, value: req.fix ? 'Fixed by ' + who : 'Answered' }, { at: f.at, col: 10, value: String((ctx && ctx.now) || ''), text: true }],
+    [f.at], (req.fix ? 'Answer fixed: ' : 'Answered: ') + recText_(f.r[4], 60));
+}
+// The row as it must read after the save: its cells with the planned values.
+function recAfter_(tab, row, cells, at) { const t = REC_TABS[tab], out = recCells_(row, t.width); if (t.bind) out[t.bind - 1] = String((row && row[t.bind - 1]) || '');
+  cells.forEach(c => { if (c.at === at) out[c.col - 1] = String(c.value); }); return out; }
+// One fingerprint of a request, without its save id or sign-in, so a reused save id with different words is told apart from a retry.
+function recSig_(req) { const keep = {}; ['kind', 'address', 'accept', 'seen', 'ref', 'tag', 'status', 'note', 'call', 'undo', 'text', 'fix', 'who'].forEach(k => { if (req && req[k] !== undefined) keep[k] = req[k]; });
+  return recFp_([JSON.stringify(keep)], 1); }
+/* ---------- R6 record plan: END ---------- */
+/* ---------- the client side, shared by the Office and the Desk (rule 19: one op, both screens) ----------
+   Records.ref(tab, row)       what a screen sends for a record it shows (row: the loaded cells; the Record id rides at REC_TABS[tab].width)
+   Records.offersOn(rows, address, listings)  the offers the engine counts for that listing: { at: row indexes, err }
+   Records.withIds(rows, ids, tab, header)  joins a separately read Record id column (and an offer's Listing column) onto loaded rows (that read may fail on an old grid)
+   Records.save(req, host)     one save. host: { engine(body) -> answer, or null where there's no engine; who }
+     office.ranchpnw.com and the web Desk: the engine's op 'record' (record id, version, script lock, a durable intent, read-back, save id).
+     claude.ai has no engine and no lock, so these writes aren't made there at all: it says "Open the Office to do this." and writes nothing.
+   It always resolves (never throws) to { ok, records, same, changed, unsure, conflict, code, reason, message }; message is what to show. */
+const Records = (() => {
+  const MSG = { busy: 'Busy for a moment. Try again.', unsure: 'I couldn’t confirm this saved. Refresh and check it before you tap again.',
+    reach: 'Couldn’t reach your Sheet, so nothing is confirmed. Refresh and check it before you tap again.', signin: 'Sign in again, then try.' };
+  const vals = r => (r && (r.values || (r.valueRanges && r.valueRanges[0] && r.valueRanges[0].values))) || [];
+  function newOp() { const a = new Uint8Array(12); try { crypto.getRandomValues(a); } catch (e) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); }
+    return 'rec-op-' + Array.from(a, b => b.toString(16).padStart(2, '0')).join(''); }
+  // ids: the Record id column read from row 1; header: whether rows[0] is the tab's header row (otherwise rows[0] is Sheet row 2)
+  function withIds(rows, ids, tab, header) { const t = REC_TABS[tab], idv = vals(ids), off = header ? 0 : 1;   // ids: the Record id column (and, for a tab with one, the Listing column after it)
+    (rows || []).forEach((r, i) => { const c = idv[i + off] || [], v = String(c[0] || '').trim(), b = t.bind ? String(c[t.bind - t.id] || '').trim() : ''; if (!Array.isArray(r)) return;
+      if (REC_ID.test(v) || b) while (r.length < t.width) r.push('');
+      if (REC_ID.test(v)) r[t.width] = v; if (b) { while (r.length < t.bind) r.push(''); r[t.bind - 1] = b; } }); return rows; }
+  function done(o) { o = o || {};
+    if (o.ok) return Object.assign({ message: '' }, o);
+    const message = o.changed || o.code === 'changed' || o.code === 'twice' ? REC_CHANGED : o.conflict ? REC_CONFLICT : o.code === 'held' ? REC_HELD : o.code === 'office' ? REC_OFFICE : o.busy ? MSG.busy : o.unsure ? MSG.unsure : o.reach ? MSG.reach : o.reason === 'locked' ? MSG.signin : o.reason || MSG.unsure;
+    return Object.assign({}, o, { ok: false, message }); }
+  const inflight = {};
+  // One save. A tap while the same save is still out is not sent again. A save with no answer, or an engine error part way, goes once more
+  // with the same save id: the engine then finishes what it started (or finds it done) and never writes twice.
+  async function save(req, host) {
+    req = Object.assign({}, req, { who: host.who }); if (!req.opId) req.opId = newOp();
+    if (!host.engine) return done({ code: 'office', nowrite: true });   // no engine here (claude.ai): nothing is written by this path
+    const key = req.kind + '|' + JSON.stringify(req.ref || req.accept || req.address || '');
+    if (inflight[key]) return done({ busy: true, nowrite: true, code: 'inflight' });
+    inflight[key] = 1;
+    try {
+      let last = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let a; try { a = await host.engine(Object.assign({ op: 'record' }, req)); } catch (e) { a = null; }
+        if (a && a.busy && attempt) return done({ unsure: true });   // the first try may still be writing: never say "nothing was written"
+        if (a && (a.ok || a.nowrite || a.unsure || a.conflict || a.refused || a.reason === 'locked')) return done(a);
+        last = a;   // no answer, or an engine error: ask once more with the same save id
+      }
+      return done(last ? Object.assign({ unsure: true }, last) : { reach: true });
+    } finally { delete inflight[key]; }
+  }
+  return { ref: recRef_, fp: recFp_, find: recFind_, plan: recPlan_, offersOn: recOffersOn_, counts: recCounts_, dealDay: recDealDay_, tag: recTag_, tagIn: recTagIn_, withIds, save, newOp, CHANGED: REC_CHANGED, CONFLICT: REC_CONFLICT, HELD: REC_HELD, OFFICE: REC_OFFICE, TABS: REC_TABS };
+})();
+if (typeof module !== 'undefined') module.exports = Records;
+
+</script>
+<script>
 /* ============================================================
    ACCEPTANCE SUITE — the blueprint's pilot criteria, as code.
    Each test builds a fresh, isolated engine with its own clock.
@@ -4512,6 +4904,41 @@ var LCTests = (function () {
     var ok = c(r({}), 'dealNote', 'Hi', 'n-1') && !c(r({ text: 'Other' }), 'dealNote', 'Hi', 'n-1') && !c(r({ op: 'n-2' }), 'dealNote', 'Hi', 'n-1')
       && !c(r({ note: 'closingNote' }), 'dealNote', 'Hi', 'n-1') && !c(r({ rev: 3 }), 'dealNote', 'Hi', 'n-1') && !c({ ok: true, rev: 4 }, 'dealNote', 'Hi', 'n-1') && !c(null, 'dealNote', 'Hi', 'n-1');
     return { pass: ok, detail: 'A bare “ok”, or a record with other words, another save id or version, stays “will sync”' };
+  });
+
+  /* R6 — writes that matter go by record identity (the same op as the Office; source/app/src/records.js) */
+  var REC = typeof Records !== 'undefined' ? Records : (typeof require === 'function' ? require('./records.js') : null);
+  function recSheet() { var h = ['Received', 'Address', 'Buyers', 'Agent', 'Brokerage', 'Price', 'Financing', 'EM', 'Credit', 'Status'];
+    var L = [['Address', 'City', 'Price', 'Status', 'Sellers', 'Page', 'Desk', 'Portal code', 'Listed', 'Photo'], ['19917 145th St E', 'Bonney Lake', 1, 'Active', '', '', '', 'DESK-TEST01', '', '']];
+    var tie = '19917 145th St E · ' + REC.tag(L[1]);   // logged from the listing: its Listing cell (S) carries the listing's tag
+    var o = function (w, st, untied) { return ['2026-12-01', '19917 145th St E', 'B (' + w + ')', '', '', 1, '', '', '', st || 'Received', '', '', '', '', '', '', '', '', untied ? '' : tie]; };
+    return { loaded: [h, o('Ana'), o('Ben')], o: o, h: h, L: L }; }
+  test('Record identity', 'Mark accepted reaches the offer the Desk showed, even after a row is inserted above', function () {
+    var x = recSheet(), live = REC.offersOn(x.loaded, '19917 145th St E', x.L).at, now = [x.h, ['2026-11-30', '100 Other St', 'X (Zed)', '', '', 1, '', '', '', 'Received'], x.o('Ana'), x.o('Ben')];
+    var p = REC.plan({ kind: 'offer', address: '19917 145th St E', accept: REC.ref('Offers', x.loaded[2]), seen: live.map(function (i) { return REC.ref('Offers', x.loaded[i]); }) }, { Offers: now, Listings: x.L }, { who: 'Chris' });
+    var ok = p.ok && p.cells.length === 2 && p.cells[1].at === 3 && p.cells[1].value === 'Accepted' && p.cells[0].at === 2 && p.cells[0].value === 'Not accepted';
+    return { pass: ok, detail: 'Ben is accepted at Sheet row 4 where he is now; the inserted row is never touched' };
+  });
+  test('Record identity', 'A record changed since the Desk loaded is refused, with nothing to write', function () {
+    var x = recSheet(), live = REC.offersOn(x.loaded, '19917 145th St E', x.L).at, now = x.loaded.map(function (r) { return r.slice(); }); now[2][5] = 2;
+    var p = REC.plan({ kind: 'offer', address: '19917 145th St E', accept: REC.ref('Offers', x.loaded[2]), seen: live.map(function (i) { return REC.ref('Offers', x.loaded[i]); }) }, { Offers: now, Listings: x.L }, { who: 'Chris' });
+    var m = REC.plan({ kind: 'mchange', ref: REC.ref('Marketing changes', ['a', 'b', 'c', 'd', 'Ready', '', '']), status: 'Approved' }, { 'Marketing changes': [['h'], ['a', 'b', 'c', 'd', 'Ready', '', 'changed']] }, {});
+    return { pass: !p.ok && p.reason === 'This changed since you opened it. Refresh.' && !p.cells && !m.ok && m.code === 'changed', detail: 'Offers and marketing changes: “This changed since you opened it. Refresh.” and no cells' };
+  });
+  test('Record identity', 'A new offer logged since the Desk loaded stops Mark accepted', function () {
+    var x = recSheet(), live = REC.offersOn(x.loaded, '19917 145th St E', x.L).at, now = x.loaded.concat([x.o('Cy')]);
+    var p = REC.plan({ kind: 'offer', address: '19917 145th St E', accept: REC.ref('Offers', x.loaded[1]), seen: live.map(function (i) { return REC.ref('Offers', x.loaded[i]); }) }, { Offers: now, Listings: x.L }, {});
+    return { pass: !p.ok && p.code === 'changed', detail: 'The comparison he saw is out of date, so nothing is marked' };
+  });
+  test('Record identity', 'An offer without a tie or its city is shown as unclear, never counted, until Chris ties it to the listing', function () {
+    var x = recSheet(), rows = [x.h, x.o('Ana'), x.o('Ben', '', true)], on = REC.offersOn(rows, '19917 145th St E', x.L);
+    var p = REC.plan({ kind: 'bind', address: '19917 145th St E', ref: REC.ref('Offers', rows[2]), tag: on.cur }, { Offers: rows, Listings: x.L }, { who: 'Chris' });
+    return { pass: on.at.join() === '1' && on.odd.join() === '2' && !!on.err && p.ok && p.cells.length === 1 && p.cells[0].col === 19 && REC.tagIn(p.cells[0].value) === on.cur, detail: 'Ben (no city, never tied) is unclear and stops saves; tying him writes the listing’s tag into his Listing cell only' };
+  });
+  test('Record identity', 'The answer’s name comes from the agent profile', function () {
+    var rows = [['h'], ['2026-12-03', 'PX', '19917 145th St E', '', 'When?', '', '', '', 'For Chris', '', '']];
+    var p = REC.plan({ kind: 'answer', ref: REC.ref('Seller questions', rows[1]), text: 'Tuesday.' }, { 'Seller questions': rows }, { who: 'Dana' });
+    return { pass: p.ok && p.cells[1].value === 'Dana' && p.cells[2].value === 'Answered' && p.cells[0].text === true, detail: 'Answered by Dana (from the profile), the words kept as text' };
   });
 
   function run(LC) {
@@ -6780,8 +7207,8 @@ function mchBlock() {
     return `<div class="card" style="padding:18px;margin-bottom:12px"><div class="eyebrow">${esc(pw ? 'New page words' : (r[2] || 'Marketing change'))}</div><p style="margin:6px 0 10px">${esc(r[3] || '')}</p>
     ${pw ? `<details style="margin:8px 0"><summary style="cursor:pointer;font-weight:600;min-height:44px">The listing page story</summary>${p.lede ? `<p style="font-weight:600">${esc(p.lede)}</p>` : ''}${para(p.story)}</details>${p.mls ? `<details style="margin:8px 0"><summary style="cursor:pointer;font-weight:600;min-height:44px">Suggested MLS remarks · ${p.mls.length} characters</summary>${para(p.mls)}<button class="chip" type="button" data-act="mch-copy" data-row="${row}">Copy the MLS remarks</button></details>` : ''}` : (r[6] ? `<p class="small muted">${esc(r[6])}</p>` : '')}
     ${/^https?:\/\//.test(r[5] || '') ? `<a class="btn text small" href="${esc(r[5])}" target="_blank" rel="noopener">See it</a>` : ''}
-    ${ui.mchNot === row ? `<form data-form="mch-redo" data-row="${row}" style="margin-top:8px"><div class="field"><label>What should change?</label><textarea name="note" rows="3" required></textarea></div><div class="chips"><button class="btn" type="submit">Redo it</button><button class="chip" type="button" data-act="mch-notx">Cancel</button></div></form>`
-      : `<div class="chips" style="margin-top:8px"><button class="btn" type="button" data-act="mch-ok" data-row="${row}">${pw ? 'Approve the page words' : 'Approve'}</button><button class="chip" type="button" data-act="mch-not" data-row="${row}">Not quite</button></div>`}</div>`; }).join('')}</div>`;
+    ${ui.mchNot === row ? `<form data-form="mch-redo" data-row="${row}" ${deskMchAttrs(r)} style="margin-top:8px"><div class="field"><label>What should change?</label><textarea name="note" rows="3" required></textarea></div><div class="chips"><button class="btn" type="submit">Redo it</button><button class="chip" type="button" data-act="mch-notx">Cancel</button></div></form>`
+      : `<div class="chips" style="margin-top:8px"><button class="btn" type="button" data-act="mch-ok" data-row="${row}" ${deskMchAttrs(r)}>${pw ? 'Approve the page words' : 'Approve'}</button><button class="chip" type="button" data-act="mch-not" data-row="${row}">Not quite</button></div>`}</div>`; }).join('')}</div>`;
 }
 function followersBlock() {
   const fs = L().followers.filter(f => f.active);
@@ -7041,17 +7468,17 @@ Object.assign(A, {
 ui.q = ui.q || {};
 function keepQuick(f) { if (!f) return; ['address', 'price', 'beds', 'baths', 'sqft', 'highlights', 'photos', 'seller', 'sellerEmail', 'tone'].forEach(k => { if (f.elements[k]) ui.q[k] = f.elements[k].value; }); ['photosReady', 'launchOk'].forEach(k => { if (f.elements[k]) ui.q[k] = f.elements[k].checked; }); }
 Object.assign(A, {
-  'mch-ok': async el => { const row = +el.dataset.row; el.disabled = true;
-    try { await callTool('Google Sheets', 'update_values', { spreadsheetId: LIVE_SHEET, range: "'Marketing changes'!E" + row, values: [['Approved']] }); if ((ui.mchRows || [])[row - 1]) ui.mchRows[row - 1][4] = 'Approved'; toast('Approved. It replaces the old version on the next run.'); render(); }
-    catch (e) { el.disabled = false; toast('Not saved. Try again.'); } },
+  'mch-ok': async el => { const r = (ui.mchRows || [])[+el.dataset.row - 1]; if (!r) return; el.disabled = true;   // R6: by record id and version, the same op as the Office
+    const ref = deskMchRef(el, r), res = await Records.save({ kind: 'mchange', ref, status: 'Approved' }, deskRecHost());
+    if (res.ok) { if (res.same || Records.ref('Marketing changes', r).ver !== ref.ver) liveLoad(true); else deskRecApply([r], res.records, 'Marketing changes'); toast('Approved. It replaces the old version on the next run.'); render(); } else deskRecFailed(res, el); },
   'mch-not': el => { ui.mchNot = +el.dataset.row; render(); },
   'mch-notx': () => { ui.mchNot = null; render(); },
   'mch-copy': async el => { const r = (ui.mchRows || [])[+el.dataset.row - 1] || [], t = mchParts(String(r[6] || '')).mls; try { await navigator.clipboard.writeText(t); toast('Copied.'); } catch (e) { toast('Select the text to copy it.'); } }
 });
 Object.assign(FORMS, { 'mch-redo': async f => { const row = +f.dataset.row, r = (ui.mchRows || [])[row - 1] || [], w = f.elements.note.value.trim(); if (!w) return; const b = f.querySelector('[type=submit]'); if (b) b.disabled = true;
-  try { await callTool('Google Sheets', 'update_values', { spreadsheetId: LIVE_SHEET, range: "'Marketing changes'!D" + row + ':E' + row, values: [[noFxJs((String(r[3] || '') + ' · Chris: ' + w).replace(/^ · /, '')), 'Redo']] });
-    deskFire('marketing · ' + (r[1] || '') + ' · ' + (r[2] || '') + ': Redo: ' + w); r[4] = 'Redo'; ui.mchNot = null; toast('Got it. I’m redoing it; it comes back here for your OK.'); render(); }
-  catch (e) { if (b) b.disabled = false; toast('Not saved. Try again.'); } } });
+  const res = await Records.save({ kind: 'mchange', ref: deskMchRef(f, r), status: 'Redo', note: w }, deskRecHost());   // R6: by record id and version
+  if (res.ok) { if (res.same || Records.ref('Marketing changes', r).ver !== deskMchRef(f, r).ver) liveLoad(true); else deskRecApply([r], res.records, 'Marketing changes'); { deskFire('marketing · ' + (r[1] || '') + ' · ' + (r[2] || '') + ': Redo: ' + w); } ui.mchNot = null; toast('Got it. I’m redoing it; it comes back here for your OK.'); render(); }
+  else deskRecFailed(res, b); } });
 Object.assign(FORMS, { 'tc-ci': () => { }, 'tc-fix': async f => { const k = f.dataset.k, r = (ui.tcRows || []).find(x => tcKey(x) === k), t = f.elements.note.value.trim(); if (!r || !t) return;
     ui.tcCalls = Object.assign({}, ui.tcCalls, { [k]: 'Change it' }); ui.tcFix = null; render(); if (await liveAppend("'TC feedback'", [liveNow(), r[1], k, 'Change it', noFxJs(t)], 'Got it. Your TC is rewriting it; the new version comes back here.')) deskFire('tc · ' + r[1] + ' · Change it now: ' + t); } });   // no means not yet: the engine queues it, this wakes it now (Chris, Dec 1, 2026)
 Object.assign(FORMS, { 'tc-edit': f => { const b = f.querySelector('[type=submit]'); if (b) { b.disabled = true; b.textContent = 'Saving…'; } tcSaveDesk(f.dataset.k, f.subject.value, f.body.value); } });
@@ -7091,8 +7518,8 @@ function deskSocRedo(set, note) {   // same as the Office: a Redo row in Marketi
   return callTool('Google Sheets', 'append_values', { spreadsheetId: LIVE_SHEET, range: "'Marketing changes'!A1", values: [[when, set.address, 'Social posts · ' + set.event, noFxJs(note), 'Redo', '', 'Chris asked for a redo of the ' + set.event + ' posts']] })
     .then(() => { deskFire('marketing · ' + set.address + ' · Social posts · ' + set.event + ': Redo: ' + note); }); }
 const PORTAL_URL = 'https://homes.ranchpnw.com/sellers';
-function sellerNames() { const k = homeKeyJs(street()), r = (ui.listRows || []).filter(x => homeKeyJs(x[0]) === k).pop(); return (r && String(r[4] || '').trim()) || 'your sellers'; }   // from the Listings tab, never baked into the public page
-function portalCode() { const k = homeKeyJs(street()), r = (ui.listRows || []).filter(x => homeKeyJs(x[0]) === k).pop(); return r ? String(r[7] || '') : ''; }   // read from the Listings tab at run time: a portal code never sits in page source
+function sellerNames() { const k = homeKeyJs(street()), r = (ui.listRows || []).filter(x => homeKeyJs(x[0]) === k && !/removed/i.test(String(x[3] || ''))).pop(); return (r && String(r[4] || '').trim()) || 'your sellers'; }   // from the Listings tab, never baked into the public page
+function portalCode() { const k = homeKeyJs(street()), r = (ui.listRows || []).filter(x => homeKeyJs(x[0]) === k && !/removed/i.test(String(x[3] || ''))).pop(); return r ? String(r[7] || '') : ''; }   // read from the Listings tab at run time: a portal code never sits in page source
 const MARKETING_PRESETS = [
   ['Agent network email — all 10 offices', '~600 agents'],
   ['Local agent calls', ''],
@@ -7117,11 +7544,13 @@ async function liveLoad(quiet) {
       callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: 'Offers!A2:Q300' }).catch(() => null),
       callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'TC shadow'!A2:L2000" }).catch(() => null),
       callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'TC feedback'!A2:E2000" }).catch(() => null),
-      callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: 'Listings!A1:K60' }).catch(() => null),
+      callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: 'Listings!A1:K' }).catch(() => null),
       callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'What happened'!A2:E800" }).catch(() => null),
       callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'Seller timeline'!A2:E1000" }).catch(() => null),
-      callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'Marketing changes'!A1:G400" }).catch(() => null)
-    ]).then(r => { ui.tlRows = liveRows(r[11]); ui.mchRows = r[12] ? liveRows(r[12]) : ui.mchRows; ui.offerRows = liveRows(r[6]); ui.listRows = liveRows(r[9]); ui.whatRows = liveRows(r[10]); ui.tcRows = liveRows(r[7]); ui.tcCalls = {}; liveRows(r[8]).forEach(x => { if (x[2] && !/^edited$/i.test(x[3] || '')) ui.tcCalls[x[2]] = x[3]; }); ui.ohRows = liveRows(r[2]); ui.showRows = liveRows(r[3]); ui.fbOk = Object.assign({}, ui.fbOk); liveRows(r[5]).forEach(x => { if (/^fb:/.test(x[0])) ui.fbOk[String(x[0]).slice(3)] = 1; }); try { applyOpenHouses(ui.ohRows); } catch (e) {}
+      callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'Marketing changes'!A1:G400" }).catch(() => null),
+      callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: 'Offers!R1:S300' }).catch(e => /grid|exceeds|out of range/i.test((e && e.message) || String(e)) ? callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: 'Offers!R1:R300' }).catch(e2 => /grid|exceeds|out of range/i.test((e2 && e2.message) || String(e2)) ? { values: [] } : null) : null),   // a grid that ends before S (or R) has no ties (or ids) yet   // R6: each record's id and its Listing tie, read on their own (an older grid may not have the columns)
+      callTool('Google Sheets', 'get_values', { spreadsheetId: LIVE_SHEET, range: "'Marketing changes'!H1:H400" }).catch(() => null)
+    ]).then(r => { if (r[6] && r[13]) Records.withIds(liveRows(r[6]), r[13], 'Offers', false); ui.offersUnread = !!(r[6] && !r[13]); if (r[12] && r[14]) Records.withIds(liveRows(r[12]), r[14], 'Marketing changes', true); ui.tlRows = liveRows(r[11]); ui.mchRows = r[12] ? liveRows(r[12]) : ui.mchRows; ui.offerRows = liveRows(r[6]); ui.listRows = liveRows(r[9]); ui.whatRows = liveRows(r[10]); ui.tcRows = liveRows(r[7]); ui.tcCalls = {}; liveRows(r[8]).forEach(x => { if (x[2] && !/^edited$/i.test(x[3] || '')) ui.tcCalls[x[2]] = x[3]; }); ui.ohRows = liveRows(r[2]); ui.showRows = liveRows(r[3]); ui.fbOk = Object.assign({}, ui.fbOk); liveRows(r[5]).forEach(x => { if (/^fb:/.test(x[0])) ui.fbOk[String(x[0]).slice(3)] = 1; }); try { applyOpenHouses(ui.ohRows); } catch (e) {}
       try { const lr = liveRows(r[4]).filter(x => String(x[1]) === '19917'); const last = lr[lr.length - 1]; if (last && !ui.photoDraft) { const j = v => { try { return JSON.parse(v || '[]'); } catch (e) { return []; } }; applyLayout({ order: j(last[2]), hidden: j(last[3]), featured: j(last[4]) }); ui.layoutSaved = last[0]; } } catch (e) {}
       return r; });
     ui.live = { at: Date.now(), leads: liveRows(leads).filter(r => r[8] !== 'test').reverse(), marketing: liveRows(mk).reverse() };
@@ -7167,10 +7596,12 @@ function photoBlock() {
 function whenMs(v) { const t = String(v || ''), m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T](\d{1,2}):(\d{2}))?/.exec(t) || /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?/.exec(t); if (!m) return 0;   // sheet dates in either shape, read the same on every browser
   const [y, mo, d] = /\//.test(t) ? [m[3], m[1], m[2]] : [m[1], m[2], m[3]]; return new Date(+y, +mo - 1, +d, +(m[4] || 12), +(m[5] || 0)).getTime(); }
 function realStage() {   // one status per home: the same answer the Office shows (accepted offer, the Listings status), never the demo's own state
-  const k = homeKeyJs(street()), r = (ui.listRows || []).filter(x => homeKeyJs(x[0]) === k).pop(), st = r ? String(r[3] || '') : '';
+  const k = homeKeyJs(street()), r = (ui.listRows || []).filter(x => homeKeyJs(x[0]) === k && !/removed/i.test(String(x[3] || ''))).pop(), st = r ? String(r[3] || '') : '';
   if (/sold|closed/i.test(st)) return 'Closed'; if (pendingDeal() || /pending|contract/i.test(st)) return 'Under contract'; if (/coming soon/i.test(st)) return 'Coming soon'; if (/active|live/i.test(st)) return 'Live';   // closed wins, like the Office and the engine
   return r ? 'Getting ready' : ''; }
-function pendingDeal() { const k = homeKeyJs(street()); return (ui.offerRows || []).filter(r => homeKeyJs(r[1]) === k && /accept|mutual|pending|contract/i.test(r[9] || '') && !/not accepted|unaccepted|rejected|withdrawn/i.test(r[9] || '')).pop() || null; }
+function pendingDeal() { const tab = [[]].concat(ui.offerRows || []);   // R6: only this listing's own offers (tied to it, or its whole address and city for a home listed once), the engine's rule
+  if (ui.offersUnread) return ui.pendingWas || null;   // ties unread this time: the last answer stands
+  return ui.pendingWas = Records.offersOn(tab, street(), ui.listRows || []).at.map(i => tab[i]).filter(r => /accept|mutual|pending|contract/i.test(r[9] || '') && !/not accepted|unaccepted|rejected|withdrawn/i.test(r[9] || '')).pop() || null; }
 function sellerDates() { const k = homeKeyJs(street()), out = {}; (ui.tcRows || []).filter(r => homeKeyJs(r[1]) === k && /^seller date:/i.test(r[2] || '')).forEach(r => { out[String(r[2]).replace(/^seller date:\s*/i, '')] = { d: r[3], note: r[4] }; });
   (ui.tlRows || []).filter(r => homeKeyJs(r[1]) === k && r[2]).forEach(r => { const x = out[r[2]] = out[r[2]] || {}; if (r[0]) x.d = r[0]; if (r[3]) x.note = r[3]; x.done = /^done/i.test(String(r[4] || '').trim()); });   // what the sellers see wins (same as the Office)
   return Object.fromEntries(Object.entries(out).sort(([, p], [, q]) => (!!p.done === !!q.done ? 0 : p.done ? -1 : 1) || String(p.d || '9').localeCompare(String(q.d || '9')))); }
@@ -7297,17 +7728,38 @@ function offerCompare(rs, money, esc, soc) {
 function offerAccepted(r) { const st = String(r[9] || ''); return /accept|mutual|pending|under contract/i.test(st) && !/not accepted|unaccepted/i.test(st); }
 function offerWho(r) { const t = String(r[2] || 'Offer'), m = /\(([^)]+)\)/.exec(t); return m ? m[1] : t.trim().split(/\s+/).slice(-1)[0]; }
 function offerRowNo(r) { const i = (ui.offerRows || []).indexOf(r); return i >= 0 ? i + 2 : 0; } // offerRows start at Offers!A2
-async function offerSetStatus(acceptRow) { const k = homeKeyJs(street()), ups = [];
-  (ui.offerRows || []).forEach(r => { if (homeKeyJs(r[1]) !== k || /withdrawn|rejected|expired/i.test(r[9] || '')) return; const n = offerRowNo(r), st = String(r[9] || '');
-    const to = acceptRow ? (n === acceptRow ? 'Accepted' : /^received|^countered/i.test(st) ? 'Not accepted' : st) : (offerAccepted(r) || /not accepted/i.test(st) ? 'Received' : st);
-    if (to !== st) ups.push({ n, r, to }); });
-  await Promise.all(ups.map(u => callTool('Google Sheets', 'update_values', { spreadsheetId: LIVE_SHEET, range: 'Offers!J' + u.n, values: [[u.to]] })));
-  ups.forEach(u => { u.r[9] = u.to; });
-  callTool('Google Sheets', 'append_values', { spreadsheetId: LIVE_SHEET, range: "'Hub done'!A1", values: [[liveNow(), 'offer-status:' + k, acceptRow ? 'offer accepted' : 'offers reopened', ups.map(u => offerWho(u.r) + ' → ' + u.to).join('; ')]] }).catch(() => {});
-}
+// R6 (Dec 5, 2026): the same record op as the Office. Every offer on this home is found by its record id or exact words and checked
+// against the version this Desk read; nothing is written by row number. Resolves to { ok, records, message }. Accepted is that offer's
+// status only, never mutual acceptance.
+// this listing's offers (Records.offersOn); without each offer's Listing cell (its read failed), a tied offer would read as untied, so
+// nothing is saved or tied until it's read
+function deskOffersOn(tab) { const on = Records.offersOn(tab, street(), ui.listRows || []);
+  return ui.offersUnread ? Object.assign(on, { tie: [], cur: '', err: 'I couldn’t read the Offers tab’s Listing column just now, so I can’t save offers yet. Refresh, then try again.' }) : on; }
+async function offerSetStatus(acceptRow, ver) { const all = ui.offerRows || [], tab = [[]].concat(all), on = deskOffersOn(tab), live = on.at, acc = acceptRow ? all[acceptRow - 2] : null;
+  if (on.err) return { ok: false, nowrite: true, message: on.err };   // an address that could be more than one listing: nothing is decided for it
+  if (acceptRow && (!acc || (ver && Records.ref('Offers', acc).ver !== ver))) return { ok: false, nowrite: true, changed: true, message: Records.CHANGED };   // that row isn't the offer that was drawn (deskRecFailed loads again)
+  const res = await Records.save({ kind: 'offer', address: street(), accept: acc ? Records.ref('Offers', acc) : null, seen: live.map(i => Records.ref('Offers', tab[i])) }, deskRecHost());
+  if (res.ok && res.same) liveLoad(true);   // saved on the first try but its answer was lost: load the rows as they are now
+  else if (res.ok) deskRecApply(live.map(i => tab[i]), res.records, 'Offers');
+  return res; }
+// The Desk's side of the record op: the engine on office.ranchpnw.com/desk (its adapter sets RANCH_RECORD), the Sheets connector on claude.ai
+function deskRecHost() { return { engine: typeof window !== 'undefined' && typeof window.RANCH_RECORD === 'function' ? window.RANCH_RECORD : null, call: callTool, sheet: LIVE_SHEET, who: String((T().agent && T().agent.name) || '').split(' ')[0], stamp: liveNow }; }
+// a marketing change's button carries the record it was drawn for (id and version), so a refresh can't move the tap to another row
+function deskMchAttrs(r) { const q = Records.ref('Marketing changes', r); return `data-rid="${esc(q.id)}" data-ver="${esc(q.ver)}"`; }
+function deskMchRef(el, r) { return el.dataset.ver ? { id: el.dataset.rid || '', ver: el.dataset.ver } : Records.ref('Marketing changes', r); }
+function deskRecApply(loaded, recs, tab) { const t = Records.TABS[tab], w = t.width; (recs || []).forEach((q, k) => { const r = loaded[k]; if (!r || !q) return; for (let i = 0; i < w; i++) r[i] = q.values[i]; if (q.id) r[w] = q.id; if (t.bind && typeof q.bind === 'string') { while (r.length < t.bind) r.push(''); r[t.bind - 1] = q.bind; } }); }
+// the same tie as the Office: an offer shown as unclear is this listing's (its Listing cell gets the listing's tag), one offer at a time
+async function offerTie(row, ver) { const all = ui.offerRows || [], tab = [[]].concat(all), on = deskOffersOn(tab), r = all[row - 2];
+  if (!r || Records.ref('Offers', r).ver !== ver || (on.tie || []).indexOf(row - 1) < 0 || !on.cur) return { ok: false, nowrite: true, changed: true, message: Records.CHANGED };
+  const res = await Records.save({ kind: 'bind', address: street(), ref: Records.ref('Offers', r), tag: on.cur }, deskRecHost());
+  if (res.ok && res.same) liveLoad(true); else if (res.ok) deskRecApply([r], res.records, 'Offers');
+  return res; }
+// A save that didn't go through: say why; a change since this Desk loaded loads the live rows again; the button comes back only when nothing was written
+function deskRecFailed(res, el) { toast(res.message); if (res.changed || res.code === 'same') { liveLoad(true); return; } if (el && (res.nowrite || res.reach) && !res.unsure) el.disabled = false; }
 function offerBlock() {
   if (!isStaff() || !caps.mcp || !ui.live) return '';
-  const k = homeKeyJs(street()), rs = (ui.offerRows || []).filter(r => homeKeyJs(r[1]) === k && !/withdrawn|rejected|expired/i.test(r[9] || ''));
+  const k = homeKeyJs(street()), tab = [[]].concat(ui.offerRows || []), on = deskOffersOn(tab);   // R6: the listing's own offers, by its whole address
+  const rs = on.at.concat(on.odd || []).sort((x, y) => x - y).map(i => tab[i]);   // plus any that are unclear (could be this home): shown, and a tap says why it can't save yet
   if (!rs.length) return '';
   const acc = rs.find(offerAccepted), others = acc ? rs.filter(r => r !== acc) : rs;
   const num = v => +String(v || '').replace(/[^\d.]/g, '') || 0, $ = v => '$' + Math.round(v).toLocaleString('en-US'), lp = num(V('price'));
@@ -7321,7 +7773,8 @@ function offerBlock() {
     ${!acc && rs.length > 1 ? `<div style="margin:12px 0 4px">${offerCompare(rs.slice(), money, esc, socCheck)}</div><details style="margin-top:12px"><summary class="small" style="cursor:pointer;font-weight:600">Each offer in full, with its email</summary>` : ''}
     ${(acc ? [acc] : rs).slice().reverse().map(card).join('')}${!acc && rs.length > 1 ? '</details>' : ''}
     ${acc && others.length ? `<details style="margin-top:12px"${ui.offerOthers ? ' open' : ''}><summary class="small" style="cursor:pointer;font-weight:600">${others.length} other offer${others.length > 1 ? 's' : ''} · ${esc(others.map(r => offerWho(r) + ' ' + money(num(r[5]))).join(' · '))} · side by side</summary><div style="margin:12px 0 4px">${offerCompare(rs.slice(), money, esc, socCheck)}</div>${others.slice().reverse().map(card).join('<hr style="border:0;border-top:1px solid var(--line);margin:0">')}</details>` : ''}
-    ${!acc ? `<div class="chips" style="margin:14px 0 0">${rs.map(r => `<button class="chip" data-act="offer-accept" data-r="${offerRowNo(r)}">${ui.offerSure === offerRowNo(r) ? 'Tap again: ' + esc(offerWho(r)) + ' accepted' : esc(offerWho(r)) + ' accepted'}</button>`).join('')}</div><p class="small muted" style="margin:6px 0 0">Once your sellers sign, tap the accepted one. This folds into a summary and the other offers stay saved.</p>` : `<div class="chips" style="margin:12px 0 0"><button class="chip" data-act="offer-reopen">Not accepted after all</button></div>`}
+    ${(on.odd || []).length || ui.offersUnread ? `<p class="small" style="margin:14px 0 6px">${esc(on.err)}</p><div class="chips">${(on.cur ? on.tie || [] : []).map(i => tab[i]).map(r => `<button class="chip" data-act="offer-tie" data-r="${offerRowNo(r)}" data-ver="${esc(Records.ref('Offers', r).ver)}">${ui.offerTieSure === Records.ref('Offers', r).ver ? 'Tap again to tie ' + esc(offerWho(r)) + '’s offer to this listing' : 'Tie ' + esc(offerWho(r)) + '’s offer (' + esc(r[1]) + ') to this listing'}</button>`).join('')}</div>` : ''}
+    ${!acc ? `<div class="chips" style="margin:14px 0 0">${rs.map(r => `<button class="chip" data-act="offer-accept" data-r="${offerRowNo(r)}" data-ver="${esc(Records.ref('Offers', r).ver)}">${ui.offerSure === Records.ref('Offers', r).ver ? 'Tap again: ' + esc(offerWho(r)) + ' accepted' : esc(offerWho(r)) + ' accepted'}</button>`).join('')}</div><p class="small muted" style="margin:6px 0 0">Once your sellers sign, tap the accepted one. This folds into a summary and the other offers stay saved.</p>` : `<div class="chips" style="margin:12px 0 0"><button class="chip" data-act="offer-reopen">Not accepted after all</button></div>`}
     <p class="small muted" style="margin-top:10px">Private to you. The sellers’ portal never shows offers or agent details.</p></div>`;
 }
 /* ---------- TC drafts on the Desk: Gmail drafts the TC made for this listing ("Gmail draft created:" rows in TC shadow, column F = the
@@ -7589,9 +8042,11 @@ Object.assign(A, {
   'offer-mail': async (el) => { const t = el.dataset.t; ui.offerMail = Object.assign({}, ui.offerMail, { [t]: 'loading' }); render();
     try { const g = await callTool('Gmail', 'get_thread', { threadId: t, messageFormat: 'PLAIN_TEXT' }); ui.offerMail[t] = ((g && g.messages) || []).filter(x => !/no-?reply|do-?not-?reply|mailer-daemon|notifications?@/i.test(x.sender || '')); }
     catch (e) { ui.offerMail[t] = { error: (e && e.message) || 'not available' }; } render(); },
-  'offer-accept': async (el) => { const n = +el.dataset.r; if (ui.offerSure !== n) { ui.offerSure = n; return render(); }
-    ui.offerSure = null; try { await offerSetStatus(n); toast('Marked accepted. The other offers stay saved.'); } catch (e) { toast('Not saved — ' + ((e && e.message) || 'try again') + '.'); } render(); },
-  'offer-reopen': async () => { try { await offerSetStatus(0); toast('Back to comparing offers.'); } catch (e) { toast('Not saved — ' + ((e && e.message) || 'try again') + '.'); } render(); },
+  'offer-accept': async (el) => { const n = +el.dataset.r, v = el.dataset.ver; if (ui.offerSure !== v) { ui.offerSure = v; return render(); }   // the confirm is for the offer as drawn, not a row number
+    ui.offerSure = null; el.disabled = true; const res = await offerSetStatus(n, v); if (res.ok) toast('Marked accepted. The other offers stay saved.'); else deskRecFailed(res, el); render(); },
+  'offer-tie': async (el) => { const n = +el.dataset.r, v = el.dataset.ver; if (ui.offerTieSure !== v) { ui.offerTieSure = v; return render(); }
+    ui.offerTieSure = null; el.disabled = true; const res = await offerTie(n, v); if (res.ok) toast('Tied to this listing.'); else deskRecFailed(res, el); render(); },
+  'offer-reopen': async (el) => { el.disabled = true; const res = await offerSetStatus(0); if (res.ok) toast('Back to comparing offers.'); else deskRecFailed(res, el); render(); },
   'tc-edit': (el) => { ui.tcEdit = el.dataset.k; ui.tcSure = null; render(); },
   'tc-editx': () => { ui.tcEdit = null; render(); },
   'tc-retry': (el) => { if ((ui.tcDraft || {})[el.dataset.k] === 'loading') return; if (ui.tcDraft) delete ui.tcDraft[el.dataset.k]; tcDraftFetch(el.dataset.k); render(); },   // a tap, so the shell can ask Chris to allow Gmail
@@ -7869,7 +8324,9 @@ const SocialUI = (() => {
    Weekly review (Approve / Edit (stored as "Not quite") / I don't understand / Skip / Undo; picks: A/B/C, None of these (with a note)), "Something's off" (papercuts),
    seller questions from the portal ("Ask Chris": answer, or fix an auto-answer), "Seller asked…" quick log,
    section usage counts, and Arrange (move or hide sections). Playbooks: source/playbooks/.
-   Host hooks: ImproveUI.init({ call, render, toast, sheet, close, where, home, redo(set, note), tcChange(key, note) }); redo and tcChange redo an item right away when it "feels off" */
+   Host hooks: ImproveUI.init({ call, record, render, toast, sheet, close, where, home, redo(set, note), tcChange(key, note) }); redo and tcChange redo an item right away when it "feels off".
+   record(req): the host's record op (R6, source/app/src/records.js). A review call, an Undo and a seller answer go through it: found by
+   record id or exact words, checked against the version this screen read, never written by the row number from the last load. */
 const ImproveUI = (() => {
   function sheetMs(v) { const t = String(v || ''), m = /^(\d{1,2})\/(\d{1,2})\/(\d{4}),? (\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?/i.exec(t); if (!m) return Date.parse(t) || 0; let h = +m[4] % 12; if (/pm/i.test(m[6] || '')) h += 12; else if (!m[6]) h = +m[4]; return new Date(+m[3], +m[1] - 1, +m[2], h, +m[5]).getTime(); }   // Sheet dates read the same on Safari
   const SHEET = '1ROkc-18VbSn7kkLZYrTyJYiooMDLbBxYR0SSWItll2E', REVIEW_TASK = 'trig_01NP2yrTmhZpkDmgF4K5tv4K';
@@ -7884,11 +8341,22 @@ const ImproveUI = (() => {
   async function load() {
     if (!H) return;
     try {
-      const [a, b] = await Promise.all([H.call('Google Sheets', 'get_values', { spreadsheetId: SHEET, range: "'Improvement review'!A1:N400" }), H.call('Google Sheets', 'get_values', { spreadsheetId: SHEET, range: "'Seller questions'!A1:K800" })]);
-      review = vals(a).map((r, i) => ({ r, row: i + 1 })).slice(1); qs = vals(b).map((r, i) => ({ r, row: i + 1 })).slice(1); H.render();
+      const idc = range => H.call('Google Sheets', 'get_values', { spreadsheetId: SHEET, range }).catch(() => null);   // each record's id, read on its own (an older grid may not have the column yet)
+      const [a, b, ai, bi] = await Promise.all([H.call('Google Sheets', 'get_values', { spreadsheetId: SHEET, range: "'Improvement review'!A1:N400" }), H.call('Google Sheets', 'get_values', { spreadsheetId: SHEET, range: "'Seller questions'!A1:K800" }), idc("'Improvement review'!O1:O400"), idc("'Seller questions'!L1:L800")]);
+      review = vals(a).map((r, i) => ({ r, row: i + 1 })).slice(1); qs = vals(b).map((r, i) => ({ r, row: i + 1 })).slice(1);
+      if (ai) Records.withIds(review.map(x => x.r), ai, 'Improvement review', false); if (bi) Records.withIds(qs.map(x => x.r), bi, 'Seller questions', false);
+      review.forEach(x => { const d = drafts[dk('r', x)]; if (d) busy[x.row] = d.mode; }); qs.forEach(x => { if (drafts[dk('q', x)]) busy['q' + x.row] = 'open'; });   // a box that was open when its save was refused opens again, words kept
+      H.render();
     } catch (x) { if (++tries < 6) setTimeout(load, 4000); }
   }
-  const set = (range, values) => H.call('Google Sheets', 'update_values', { spreadsheetId: SHEET, range, values });
+  // R6: one record save; on success the loaded row takes the cells as written, and the answer's row number (where it is now) is what the playbook hears
+  // words typed into a box whose save was refused (the record changed): kept, by the record's own words, so they come back after it loads again
+  const drafts = {}, dk = (p, x) => [p, x.r[0], x.r[2], p === 'q' ? x.r[4] : ''].join('|'), draft = (p, x) => (drafts[dk(p, x)] || {}).text;
+  async function rec(x, tab, req) { const res = await H.record(Object.assign({ ref: Records.ref(tab, x.r) }, req));
+    if (res.ok && res.records && res.records[0]) { const q = res.records[0], w = Records.TABS[tab].width; for (let i = 0; i < w; i++) x.r[i] = q.values[i]; if (q.id) x.r[w] = q.id; x.now = q.row; }
+    if (!res.ok && (res.changed || res.code === 'same')) setTimeout(load, 0);   // a record that changed since this screen loaded: load it again
+    else if (res.ok && res.same && !(res.records && res.records[0])) setTimeout(load, 0);   // saved on the first try, but its answer was lost: show the row as it is now
+    return res; }
   const add = (tab, values) => H.call('Google Sheets', 'append_values', { spreadsheetId: SHEET, range: `'${tab}'!A1`, values });
   const fire = (id, text) => { if (!/PENDING/.test(id)) H.call('Claude Code Remote', 'fire_trigger', { trigger_id: id, text }).catch(() => {}); };
 
@@ -7910,17 +8378,22 @@ const ImproveUI = (() => {
       ${choices(r[6]).length ? `${r[5] ? `<div class="imp-ba" style="grid-template-columns:1fr"><div><span>The one that felt off</span>${e(r[5])}</div></div>` : ''}<p class="imp-s" style="margin-top:10px">Which one sounds like you?</p>${choices(r[6]).map(c => `<div class="imp-ba" style="grid-template-columns:1fr"><div><span>Version ${e(c.k)}</span>${e(c.t)}</div></div>`).join('')}`
         : r[5] || r[6] ? `<div class="imp-ba"><div><span>Before</span>${e(r[5])}</div><div><span>After</span>${e(r[6])}</div></div>` : ''}
       ${r[7] ? `<p class="imp-s">Where it shows up: ${e(r[7])}</p>` : ''}${r[8] ? `<p class="imp-s">Tested: ${e(r[8])}</p>` : ''}
-      ${b === 'none' ? `<label class="imp-lab">What felt off, or what would you want it to say instead? It comes back with new versions.<textarea class="imp-ta" data-imp-note="${x.row}" rows="2"></textarea></label><div class="imp-acts"><button class="imp-btn" data-imp="none-save" data-row="${x.row}">Send</button><button class="imp-btn ghost" data-imp="cancel" data-row="${x.row}">Cancel</button></div>`
-        : b === 'note' ? `<label class="imp-lab">What would you change? One line is plenty.<textarea class="imp-ta" data-imp-note="${x.row}" rows="2"></textarea></label><div class="imp-acts"><button class="imp-btn" data-imp="notquite-save" data-row="${x.row}">Send</button><button class="imp-btn ghost" data-imp="cancel" data-row="${x.row}">Cancel</button></div>`
+      ${b === 'none' ? `<label class="imp-lab">What felt off, or what would you want it to say instead? It comes back with new versions.<textarea class="imp-ta" data-imp-note="${x.row}" rows="2">${e(draft('r', x) || '')}</textarea></label><div class="imp-acts"><button class="imp-btn" data-imp="none-save" data-row="${x.row}">Send</button><button class="imp-btn ghost" data-imp="cancel" data-row="${x.row}">Cancel</button></div>`
+        : b === 'note' ? `<label class="imp-lab">What would you change? One line is plenty.<textarea class="imp-ta" data-imp-note="${x.row}" rows="2">${e(draft('r', x) || '')}</textarea></label><div class="imp-acts"><button class="imp-btn" data-imp="notquite-save" data-row="${x.row}">Send</button><button class="imp-btn ghost" data-imp="cancel" data-row="${x.row}">Cancel</button></div>`
         : b ? `<p class="imp-s">${e(b)}</p>` : choices(r[6]).length ? `<div class="imp-acts">${choices(r[6]).map(c => `<button class="imp-btn" data-imp="pick" data-v="${e(c.k)}" data-row="${x.row}">${e(c.k)} sounds like me</button>`).join('')}<button class="imp-btn ghost" data-imp="call" data-v="I don't understand" data-row="${x.row}">I don't understand</button><button class="imp-btn ghost" data-imp="none" data-row="${x.row}">None of these</button></div>` : `<div class="imp-acts"><button class="imp-btn" data-imp="call" data-v="Approve" data-row="${x.row}">Approve</button><button class="imp-btn ghost" data-imp="notquite" data-row="${x.row}">Edit</button><button class="imp-btn ghost" data-imp="call" data-v="I don't understand" data-row="${x.row}">I don't understand</button><button class="imp-btn ghost" data-imp="call" data-v="Skip" data-row="${x.row}">Skip</button></div>`}</div>`;
   }
   async function call(row, v, note) {
+    const x = (review || []).find(y => y.row === +row); if (!x || busy[row] === 'Saving…') return;
     busy[row] = 'Saving…'; H.render();
-    try { await set(`'Improvement review'!J${row}:K${row}`, [[v, note || '']]); const x = review.find(y => y.row === +row); if (x) { x.r[9] = v; x.r[10] = note || ''; }
-      if (v === 'Approve') fire(REVIEW_TASK, `Chris approved improvement row ${row} ("${x ? x.r[2] : ''}"). Apply it now: weekly-review.md step 5 for this row only.`);
-      if (v === 'Not quite' || v === 'None of these' || v === "I don't understand") fire(REVIEW_TASK, `Chris said "${v}" on improvement row ${row} ("${x ? x.r[2] : ''}")${note ? ' with this note: ' + note : ''}. Rework it now, today, on the same row for his OK: weekly-review.md step 5 for this row only.`);   // no means not yet: reworked the same day (Chris, Dec 1, 2026)
-      delete busy[row]; H.toast(v === 'Approve' ? 'Approved. Your playbook is updated after a quick test.' : v === 'Skip' ? 'Skipped.' : v === 'Not quite' ? 'Got it. I’m reworking it; it comes back here today.' : v === 'None of these' ? 'Got it. New versions come back today with your note in mind.' : 'I’ll explain it more simply. It comes back here today.'); }
-    catch (err) { busy[row] = 'Not saved. Try again.'; }
+    const res = await rec(x, 'Improvement review', { kind: 'review', call: v, note: note || '' });
+    delete drafts[dk('r', x)];
+    if (!res.ok && (res.changed || res.code === 'same') && note) drafts[dk('r', x)] = { mode: v === 'None of these' ? 'none' : 'note', text: note };
+    if (res.ok) { const at = x.now || row;
+      if (v === 'Approve') fire(REVIEW_TASK, `Chris approved improvement row ${at} ("${x.r[2]}"). Apply it now: weekly-review.md step 5 for this row only.`);
+      if (/^Picked [A-D]$/.test(v)) fire(REVIEW_TASK, `Chris picked version ${v.slice(-1)} on improvement row ${at}. Apply what that choice shows (weekly-review.md step 5).`);
+      if ((v === 'Not quite' || v === 'None of these' || v === "I don't understand")) fire(REVIEW_TASK, `Chris said "${v}" on improvement row ${at} ("${x.r[2]}")${note ? ' with this note: ' + note : ''}. Rework it now, today, on the same row for his OK: weekly-review.md step 5 for this row only.`);   // no means not yet: reworked the same day (Chris, Dec 1, 2026)
+      delete busy[row]; H.toast(v === 'Approve' ? 'Approved. Your playbook is updated after a quick test.' : v === 'Skip' ? 'Skipped.' : v === 'Not quite' ? 'Got it. I’m reworking it; it comes back here today.' : v === 'None of these' ? 'Got it. New versions come back today with your note in mind.' : /^Picked /.test(v) ? 'Got it. I’ll use that version.' : 'I’ll explain it more simply. It comes back here today.'); }
+    else { busy[row] = res.changed || res.code === 'same' ? undefined : res.message; if (!busy[row]) delete busy[row]; H.toast(res.message); }   // a changed record loads again (rec), so the card shows what's there now
     H.render();
   }
 
@@ -7931,16 +8404,17 @@ const ImproveUI = (() => {
     const r = x.r, b = busy['q' + x.row];
     return `<div class="imp-card"><div class="imp-t">${e(r[2])}${r[3] ? ` <span class="imp-s">· ${e(r[3])}</span>` : ''}</div><p class="imp-q">“${e(r[4])}”</p>
       ${mode === 'fix' ? `<p class="imp-s">Answered for you: ${e(r[6])}${r[10] ? ` <span>(from ${e(r[10])})</span>` : ''}</p>` : r[6] ? `<p class="imp-s">Sent so far: ${e(r[6])}</p>` : ''}
-      ${b === 'open' ? `<textarea class="imp-ta" data-imp-ans="${x.row}" rows="3">${e(mode === 'fix' ? r[6] : '')}</textarea><div class="imp-acts"><button class="imp-btn" data-imp="${mode === 'fix' ? 'fix-save' : 'answer-save'}" data-row="${x.row}">Post to their portal</button><button class="imp-btn ghost" data-imp="qcancel" data-row="${x.row}">Cancel</button></div><p class="imp-s">Shows in their seller portal. ${new Date().getHours() >= 20 || new Date().getHours() < 8 ? 'It’s after hours, so it will show at 8 AM.' : ''}</p>`
+      ${b === 'open' ? `<textarea class="imp-ta" data-imp-ans="${x.row}" rows="3">${e(draft('q', x) != null ? draft('q', x) : mode === 'fix' ? r[6] : '')}</textarea><div class="imp-acts"><button class="imp-btn" data-imp="${mode === 'fix' ? 'fix-save' : 'answer-save'}" data-row="${x.row}">Post to their portal</button><button class="imp-btn ghost" data-imp="qcancel" data-row="${x.row}">Cancel</button></div><p class="imp-s">Shows in their seller portal. ${new Date().getHours() >= 20 || new Date().getHours() < 8 ? 'It’s after hours, so it will show at 8 AM.' : ''}</p>`
         : b ? `<p class="imp-s">${e(b)}</p>` : `<div class="imp-acts"><button class="imp-btn${mode === 'fix' ? ' ghost' : ''}" data-imp="qopen" data-row="${x.row}">${mode === 'fix' ? 'Fix' : 'Answer'}</button></div>`}</div>`;
   }
   async function answer(row, text, fix) {
-    const x = qs.find(y => y.row === +row); if (!x || !text.trim()) return;
+    const x = (qs || []).find(y => y.row === +row); if (!x || !text.trim() || busy['q' + row] === 'Posting…') return;
     busy['q' + row] = 'Posting…'; H.render();
-    try { await set(`'Seller questions'!G${row}:J${row}`, [[text.trim(), 'Chris', fix ? 'Fixed by Chris' : 'Answered', now()]]);
-      if (fix && x.r[6] !== text.trim()) add('Edits', [[now(), H.where || 'Office', 'portal answer', 'seller', x.r[6], text.trim(), homeNum(x.r[2]), 'fixed an auto-answer']]).catch(() => {});
-      x.r[6] = text.trim(); x.r[7] = 'Chris'; x.r[8] = fix ? 'Fixed by Chris' : 'Answered'; x.r[9] = now(); delete busy['q' + row]; H.toast('Posted to their portal.'); }
-    catch (err) { busy['q' + row] = 'Not posted. Try again.'; }
+    const was = String(x.r[6] || ''), res = await rec(x, 'Seller questions', { kind: 'answer', text: text.trim(), fix: !!fix });
+    delete drafts[dk('q', x)]; if (!res.ok && (res.changed || res.code === 'same')) drafts[dk('q', x)] = { mode: 'open', text: text.trim() };
+    if (res.ok) { if (fix && was !== text.trim()) add('Edits', [[now(), H.where || 'Office', 'portal answer', 'seller', was, text.trim(), homeNum(x.r[2]), 'fixed an auto-answer']]).catch(() => {});
+      delete busy['q' + row]; H.toast('Posted to their portal.'); }
+    else { if (res.changed || res.code === 'same') delete busy['q' + row]; else busy['q' + row] = res.message; H.toast(res.message); }
     H.render();
   }
 
@@ -8017,16 +8491,18 @@ const ImproveUI = (() => {
     if (a === 'none') { busy[row] = 'none'; return H.render(); }
     if (a === 'none-save') { const t = document.querySelector(`[data-imp-note="${row}"]`); return call(row, 'None of these', t ? t.value : ''); }
     if (a === 'notquite-save') { const t = document.querySelector(`[data-imp-note="${row}"]`); return call(row, 'Not quite', t ? t.value : ''); }
-    if (a === 'cancel') { delete busy[row]; return H.render(); }
-    if (a === 'undo') { try { await set(`'Improvement review'!N${row}`, [['Undo']]); const x = review.find(y => y.row === +row); if (x) x.r[13] = 'Undo'; fire(REVIEW_TASK, `Chris tapped Undo on improvement row ${row}. Undo it now: weekly-review.md step 5.`); H.toast('Undoing it now.'); } catch (x) { H.toast('Not saved. Try again.'); } return H.render(); }
+    if (a === 'cancel') { delete busy[row]; const x = (review || []).find(y => y.row === +row); if (x) delete drafts[dk('r', x)]; return H.render(); }
+    if (a === 'undo') { const x = (review || []).find(y => y.row === +row); if (!x || b.disabled) return; b.disabled = true;
+      const res = await rec(x, 'Improvement review', { kind: 'review', undo: true });
+      if (res.ok) { fire(REVIEW_TASK, `Chris tapped Undo on improvement row ${x.now || row}. Undo it now: weekly-review.md step 5.`); H.toast('Undoing it now.'); } else { b.disabled = false; H.toast(res.message); } return H.render(); }
     if (a === 'qopen') { busy['q' + row] = 'open'; return H.render(); }
-    if (a === 'qcancel') { delete busy['q' + row]; return H.render(); }
+    if (a === 'qcancel') { delete busy['q' + row]; const x = (qs || []).find(y => y.row === +row); if (x) delete drafts[dk('q', x)]; return H.render(); }
     if (a === 'answer-save' || a === 'fix-save') { const t = document.querySelector(`[data-imp-ans="${row}"]`); return answer(row, t ? t.value : '', a === 'fix-save'); }
     if (a === 'off') return offSheet();
     if (a === 'asked') return askedSheet();
     if (a === 'teach') return teachSheet();
     if (a === 'tone') return toneSheet(b.dataset.id);
-    if (a === 'pick') { const x = (review || []).find(y => y.row === +row); if (x) fire(REVIEW_TASK, `Chris picked version ${b.dataset.v} on improvement row ${row}. Apply what that choice shows (weekly-review.md step 5).`); return call(row, 'Picked ' + b.dataset.v); }
+    if (a === 'pick') return call(row, 'Picked ' + b.dataset.v);   // the playbook hears about it once the pick is saved (call)
     if (a === 'review') return H.sheet(`<p class="date">Weekly review</p><h3>Ways to make it better</h3><p class="s" style="margin:-4px 0 14px">Each one is a small change, tested before it goes live. Nothing changes without your OK.</p><div id="impbody">${reviewHtml()}</div><div class="acts"><button class="pill ghost" data-act="close">Close</button></div>`);
     if (a === 'questions') return H.sheet(`<p class="date">Seller questions</p><h3>From the seller portals</h3><div id="impq">${questionsBody()}</div><div class="acts"><button class="pill ghost" data-act="close">Close</button></div>`);
     if (a === 'arrange') return arrangeSheet(H.wrap());
@@ -10040,7 +10516,7 @@ if (SITE && SITE.api) fetch(SITE.api + '?api=layout&page=' + encodeURIComponent(
 if (SITE && SITE.api) fetch(SITE.api + '?api=status&page=' + encodeURIComponent(SITE.page)).then(r => r.json()).then(d => { if (!d || !d.label) return; ui.liveStatus = d; render(); }).catch(() => {});
 if (SITE && SITE.api) fetch(SITE.api + '?api=openhouses&page=' + encodeURIComponent(SITE.page)).then(r => r.json()).then(d => { if (d && d.rows) { applyOpenHouses(d.rows); render(); } }).catch(() => {});
 if (window.claude && claude.use) connect();
-if (typeof ImproveUI !== 'undefined') ImproveUI.init({ call: callTool, render: () => render(), toast, sheet, close: closeSheet, redo: deskSocRedo, where: 'Desk', home: street() });
+if (typeof ImproveUI !== 'undefined') ImproveUI.init({ call: callTool, record: req => Records.save(req, deskRecHost()), render: () => render(), toast, sheet, close: closeSheet, redo: deskSocRedo, where: 'Desk', home: street() });
 if (typeof SocialUI !== 'undefined') SocialUI.init({ call: callTool, render: () => render(), toast, redo: deskSocRedo, base: '', where: 'Desk', claudeUrl: 'https://claude.ai/artifact/Q228GwN6dXQQxY6SZNdfFA' });
 }
 
